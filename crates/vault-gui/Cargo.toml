@@ -1,0 +1,18 @@
+[package]
+name = "vault-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vault-uploader"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+directories.workspace = true
+eframe.workspace = true
+rfd.workspace = true
+vault-core = { path = "../vault-core" }
+vault-gdrive = { path = "../vault-gdrive" }
+zeroize.workspace = true

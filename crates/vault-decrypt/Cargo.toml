@@ -1,0 +1,19 @@
+[package]
+name = "vault-decrypt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vault-decrypt"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+indicatif.workspace = true
+rpassword.workspace = true
+vault-core = { path = "../vault-core" }
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile = "3.14"
