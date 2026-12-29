@@ -5,20 +5,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use chrono::Utc;
+use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 use zeroize::Zeroizing;
 
 use crate::crypto::{
-    random_16_bytes, seal_manifest, ChunkSink, ChunkUploadWriter, ChunkedEncryptor,
-    EncryptorProgress, MasterKey,
+    random_16_bytes, seal_manifest_for_format, ChunkSink, ChunkUploadWriter, ChunkedEncryptor,
+    EncryptorProgress, MasterKey, StreamCursor,
 };
 use crate::error::{Result, VaultError};
 use crate::format::{
-    BackupMetadata, ChunkRecord, CompressionMode, KdfParams, VaultManifest,
-    DEFAULT_CHUNK_SIZE_BYTES, MANIFEST_FILENAME, MIN_CHUNK_SIZE_BYTES,
+    BackupFormat, BackupMetadata, ChunkRecord, CompressionMode, FileIndexEntry, KdfParams,
+    VaultManifest, DEFAULT_CHUNK_SIZE_BYTES, MANIFEST_FILENAME, MIN_CHUNK_SIZE_BYTES,
 };
 
-/// Where the encrypted `manifest.vdrv.json` (containing the Argon2id salt and chunk list) is stored.
+/// Where the encrypted `manifest.vdrv.json` (containing the Argon2id salt and file/chunk index) is stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManifestDelivery {
     /// Upload/write the manifest only to the destination sink (e.g. Google Drive).
@@ -38,6 +39,7 @@ pub struct BackupConfig {
     pub chunk_size_limit: u64,
     pub compression: CompressionMode,
     pub zstd_level: i32,
+    pub format: BackupFormat,
     pub manifest_delivery: ManifestDelivery,
     /// Optional KDF overrides (mainly for fast unit tests; `None` uses strong production defaults).
     pub kdf_override: Option<(u32, u32, u32)>,
@@ -58,6 +60,7 @@ impl BackupConfig {
             chunk_size_limit: DEFAULT_CHUNK_SIZE_BYTES,
             compression: CompressionMode::Zstd,
             zstd_level: 3,
+            format: BackupFormat::V2RandomAccess,
             manifest_delivery: ManifestDelivery::SinkOnly,
             kdf_override: None,
         }
@@ -143,7 +146,8 @@ pub fn scan_folder(source_dir: &Path, cancel: &AtomicBool) -> Result<FolderScan>
 }
 
 /// Execute a full on-the-fly streaming backup:
-/// `source_dir` -> `tar` -> optional `zstd` -> `ChunkedEncryptor` (AES-256-GCM) -> `ChunkSink`.
+/// - **v2 (default):** per-file independent payloads (+ optional per-file Zstd) -> `ChunkedEncryptor` (AES-256-GCM) -> `ChunkSink`, recording exact random-access chunk/frame offsets in the encrypted manifest.
+/// - **v1 (legacy):** monolithic `tar` -> optional `zstd` -> `ChunkedEncryptor` -> `ChunkSink`.
 ///
 /// Zero temporary archive or chunk files are written to disk.
 pub fn run_backup<S, F>(
@@ -219,7 +223,8 @@ where
         }
     });
 
-    let encryptor = ChunkedEncryptor::new(
+    let mut encryptor = ChunkedEncryptor::new_with_version(
+        config.format.chunk_version(),
         master_key.clone(),
         backup_id,
         config.compression,
@@ -229,43 +234,77 @@ where
         Some(enc_cb),
     )?;
 
-    // 4. Stream folder -> tar -> optional zstd -> ChunkedEncryptor.
-    let (encryptor, files_written, source_bytes_written) = match config.compression {
-        CompressionMode::None => {
-            let mut tar_builder = tar::Builder::new(encryptor);
-            tar_builder.follow_symlinks(false);
-            let (files_written, source_bytes_written) = stream_directory_into_tar(
-                &config.source_dir,
-                &mut tar_builder,
-                scan,
-                &cancel,
-                &*progress,
-            )?;
-            let encryptor = tar_builder.into_inner().map_err(map_io_or_cancel(&cancel))?;
-            (encryptor, files_written, source_bytes_written)
-        }
-        CompressionMode::Zstd => {
-            let zstd_enc = zstd::stream::write::Encoder::new(encryptor, config.zstd_level)
-                .map_err(VaultError::Io)?;
-            let mut tar_builder = tar::Builder::new(zstd_enc);
-            tar_builder.follow_symlinks(false);
-            let (files_written, source_bytes_written) = stream_directory_into_tar(
-                &config.source_dir,
-                &mut tar_builder,
-                scan,
-                &cancel,
-                &*progress,
-            )?;
-            let zstd_enc = tar_builder.into_inner().map_err(map_io_or_cancel(&cancel))?;
-            let encryptor = zstd_enc.finish().map_err(map_io_or_cancel(&cancel))?;
-            (encryptor, files_written, source_bytes_written)
-        }
-    };
+    // 4. Stream source directory according to selected format (v2 indexed random-access vs legacy v1 tar).
+    let (encryptor, files_written, source_bytes_written, directories, file_index) =
+        match config.format {
+            BackupFormat::V2RandomAccess => {
+                let (files_written, source_bytes_written, directories, file_index) =
+                    stream_directory_indexed_v2(
+                        &config.source_dir,
+                        &mut encryptor,
+                        config.compression,
+                        config.zstd_level,
+                        scan,
+                        &cancel,
+                        &*progress,
+                    )?;
+                (
+                    encryptor,
+                    files_written,
+                    source_bytes_written,
+                    directories,
+                    file_index,
+                )
+            }
+            BackupFormat::V1TarStream => {
+                let (encryptor, files_written, source_bytes_written) = match config.compression {
+                    CompressionMode::None => {
+                        let mut tar_builder = tar::Builder::new(encryptor);
+                        tar_builder.follow_symlinks(false);
+                        let (files_written, source_bytes_written) = stream_directory_into_tar(
+                            &config.source_dir,
+                            &mut tar_builder,
+                            scan,
+                            &cancel,
+                            &*progress,
+                        )?;
+                        let encryptor =
+                            tar_builder.into_inner().map_err(map_io_or_cancel(&cancel))?;
+                        (encryptor, files_written, source_bytes_written)
+                    }
+                    CompressionMode::Zstd => {
+                        let zstd_enc =
+                            zstd::stream::write::Encoder::new(encryptor, config.zstd_level)
+                                .map_err(VaultError::Io)?;
+                        let mut tar_builder = tar::Builder::new(zstd_enc);
+                        tar_builder.follow_symlinks(false);
+                        let (files_written, source_bytes_written) = stream_directory_into_tar(
+                            &config.source_dir,
+                            &mut tar_builder,
+                            scan,
+                            &cancel,
+                            &*progress,
+                        )?;
+                        let zstd_enc =
+                            tar_builder.into_inner().map_err(map_io_or_cancel(&cancel))?;
+                        let encryptor = zstd_enc.finish().map_err(map_io_or_cancel(&cancel))?;
+                        (encryptor, files_written, source_bytes_written)
+                    }
+                };
+                (
+                    encryptor,
+                    files_written,
+                    source_bytes_written,
+                    Vec::new(),
+                    Vec::new(),
+                )
+            }
+        };
 
     // 5. Finalize the final authenticated frame & chunk.
     let mut summary = encryptor.finish()?;
 
-    // 6. Build and AEAD-encrypt the manifest, then persist it via the sink.
+    // 6. Build and AEAD-encrypt the manifest, then deliver it according to `manifest_delivery`.
     let source_folder_name = config
         .source_dir
         .file_name()
@@ -282,9 +321,12 @@ where
         total_archive_bytes: summary.total_archive_bytes,
         total_encrypted_bytes: summary.total_encrypted_bytes,
         chunks: summary.chunks,
+        directories,
+        files: file_index,
     };
 
-    let manifest = seal_manifest(
+    let manifest = seal_manifest_for_format(
+        config.format,
         &master_key,
         backup_id,
         kdf,
@@ -356,7 +398,7 @@ fn map_io_or_cancel(cancel: &AtomicBool) -> impl Fn(io::Error) -> VaultError + '
     }
 }
 
-/// Normalize a relative path into forward-slash tar-safe relative components.
+/// Normalize a relative path into forward-slash safe relative components.
 fn sanitize_relative_path(rel: &Path) -> Option<PathBuf> {
     let mut clean = PathBuf::new();
     for comp in rel.components() {
@@ -391,6 +433,188 @@ impl<'a, R: Read> Read for CancellableReader<'a, R> {
     }
 }
 
+/// Reader wrapper for v2 that simultaneously hashes the original uncompressed file bytes with SHA-256,
+/// tracks total source bytes read, and enforces immediate cancellation.
+struct HashingCancellableReader<'a, R> {
+    inner: R,
+    cancel: &'a AtomicBool,
+    bytes_read: &'a mut u64,
+    file_bytes: u64,
+    hasher: Sha256,
+}
+
+impl<'a, R: Read> Read for HashingCancellableReader<'a, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+            self.file_bytes += n as u64;
+            *self.bytes_read += n as u64;
+        }
+        Ok(n)
+    }
+}
+
+/// Writer wrapper for v2 that captures the exact `StreamCursor` of the very first byte written
+/// for a file, tracks `end_chunk`, and counts exact stored payload bytes.
+struct TrackedFileWriter<'a, S: ChunkSink> {
+    encryptor: &'a mut ChunkedEncryptor<S>,
+    start_cursor: Option<StreamCursor>,
+    end_chunk: u32,
+    stored_size: u64,
+}
+
+impl<'a, S: ChunkSink> Write for TrackedFileWriter<'a, S> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.start_cursor.is_none() {
+            let cursor = self
+                .encryptor
+                .prepare_next_write_cursor()
+                .map_err(|e| match e {
+                    VaultError::Cancelled => io::Error::new(io::ErrorKind::Interrupted, "cancelled"),
+                    other => io::Error::other(other.to_string()),
+                })?;
+            self.start_cursor = Some(cursor);
+        }
+        self.encryptor.write_all(buf)?;
+        self.end_chunk = self.encryptor.active_chunk_index();
+        self.stored_size += buf.len() as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.encryptor.flush()
+    }
+}
+
+const EMPTY_SHA256_HEX: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+fn stream_directory_indexed_v2<S: ChunkSink>(
+    source_dir: &Path,
+    encryptor: &mut ChunkedEncryptor<S>,
+    compression: CompressionMode,
+    zstd_level: i32,
+    scan: FolderScan,
+    cancel: &AtomicBool,
+    progress: &(dyn Fn(PipelineEvent) + Send + Sync),
+) -> Result<(u64, u64, Vec<String>, Vec<FileIndexEntry>)> {
+    let mut files_done: u64 = 0;
+    let mut source_bytes_read: u64 = 0;
+    let mut directories: Vec<String> = Vec::new();
+    let mut file_index: Vec<FileIndexEntry> = Vec::new();
+
+    let walker = WalkDir::new(source_dir)
+        .follow_links(false)
+        .sort_by_file_name();
+
+    for entry in walker {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(VaultError::Cancelled);
+        }
+        let entry = entry.map_err(|e| VaultError::Io(io::Error::other(e.to_string())))?;
+        let full_path = entry.path();
+        let rel = match full_path.strip_prefix(source_dir) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        let Some(clean_rel) = sanitize_relative_path(rel) else {
+            continue;
+        };
+        let rel_display = clean_rel.to_string_lossy().replace('\\', "/");
+
+        let file_type = entry.file_type();
+        if file_type.is_dir() {
+            directories.push(rel_display);
+        } else if file_type.is_file() {
+            let meta = fs::metadata(full_path)?;
+            if meta.len() == 0 {
+                file_index.push(FileIndexEntry {
+                    relative_path: rel_display.clone(),
+                    original_size: 0,
+                    stored_size: 0,
+                    sha256_hex: EMPTY_SHA256_HEX.to_string(),
+                    compression: CompressionMode::None,
+                    start_chunk: 0,
+                    end_chunk: 0,
+                    start_frame_index: 0,
+                    start_frame_offset: 0,
+                    offset_in_frame: 0,
+                });
+            } else {
+                let file = File::open(full_path)?;
+                let mut reader = HashingCancellableReader {
+                    inner: file,
+                    cancel,
+                    bytes_read: &mut source_bytes_read,
+                    file_bytes: 0,
+                    hasher: Sha256::new(),
+                };
+
+                let mut tracked = TrackedFileWriter {
+                    encryptor,
+                    start_cursor: None,
+                    end_chunk: 0,
+                    stored_size: 0,
+                };
+
+                match compression {
+                    CompressionMode::None => {
+                        io::copy(&mut reader, &mut tracked).map_err(map_io_or_cancel(cancel))?;
+                    }
+                    CompressionMode::Zstd => {
+                        let mut zstd_enc =
+                            zstd::stream::write::Encoder::new(&mut tracked, zstd_level)
+                                .map_err(VaultError::Io)?;
+                        io::copy(&mut reader, &mut zstd_enc).map_err(map_io_or_cancel(cancel))?;
+                        zstd_enc.finish().map_err(map_io_or_cancel(cancel))?;
+                    }
+                }
+
+                let sha256_hex = hex::encode(reader.hasher.finalize());
+                let original_size = reader.file_bytes;
+                let stored_size = tracked.stored_size;
+                let end_chunk = tracked.end_chunk;
+                let cursor = tracked.start_cursor.unwrap_or(StreamCursor {
+                    chunk_index: 0,
+                    frame_index: 0,
+                    frame_offset: 0,
+                    offset_in_frame: 0,
+                });
+
+                file_index.push(FileIndexEntry {
+                    relative_path: rel_display.clone(),
+                    original_size,
+                    stored_size,
+                    sha256_hex,
+                    compression,
+                    start_chunk: cursor.chunk_index,
+                    end_chunk,
+                    start_frame_index: cursor.frame_index,
+                    start_frame_offset: cursor.frame_offset,
+                    offset_in_frame: cursor.offset_in_frame,
+                });
+            }
+
+            files_done += 1;
+            progress(PipelineEvent::ReadingFile {
+                relative_path: rel_display,
+                files_done,
+                total_files: scan.total_files,
+                source_bytes_read,
+                total_source_bytes: scan.total_bytes,
+            });
+        }
+    }
+
+    Ok((files_done, source_bytes_read, directories, file_index))
+}
+
 fn stream_directory_into_tar<W: Write>(
     source_dir: &Path,
     tar_builder: &mut tar::Builder<W>,
@@ -416,7 +640,6 @@ fn stream_directory_into_tar<W: Write>(
             Err(_) => continue,
         };
         let Some(clean_rel) = sanitize_relative_path(rel) else {
-            // Root directory itself
             continue;
         };
 
@@ -453,7 +676,6 @@ fn stream_directory_into_tar<W: Write>(
                 total_source_bytes: scan.total_bytes,
             });
         }
-        // Symlinks and special device files are intentionally skipped for portable, safe archival.
     }
 
     Ok((files_done, source_bytes_read))

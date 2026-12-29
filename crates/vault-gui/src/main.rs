@@ -899,7 +899,7 @@ impl eframe::App for VaultDriveApp {
                             );
                             badge(ui, "AES-256-GCM", Color32::from_rgb(16, 185, 129));
                             badge(ui, "Argon2id", Color32::from_rgb(56, 189, 248));
-                            badge(ui, "500 MiB Stream", Color32::from_rgb(168, 85, 247));
+                            badge(ui, "v2 Random-Access · 500 MiB", Color32::from_rgb(168, 85, 247));
                         });
                         ui.label(
                             RichText::new(

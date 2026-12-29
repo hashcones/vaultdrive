@@ -5,20 +5,24 @@ pub mod pipeline;
 pub mod restore;
 
 pub use crypto::{
-    open_manifest, seal_manifest, ChunkSink, ChunkSource, ChunkUploadWriter, ChunkedDecryptor,
-    ChunkedEncryptor, EncryptorProgress, MasterKey,
+    open_manifest, seal_manifest, seal_manifest_for_format, ChunkSink, ChunkSource,
+    ChunkUploadWriter, ChunkedDecryptor, ChunkedEncryptor, EncryptorProgress, MasterKey,
+    RandomAccessFileReader, StreamCursor,
 };
 pub use error::{Result, VaultError};
 pub use format::{
-    chunk_filename, BackupMetadata, ChunkHeader, ChunkRecord, CompressionMode, KdfParams,
-    VaultManifest, DEFAULT_CHUNK_SIZE_BYTES, MANIFEST_FILENAME, MIN_CHUNK_SIZE_BYTES,
+    chunk_filename, BackupFormat, BackupMetadata, ChunkHeader, ChunkRecord, CompressionMode,
+    FileIndexEntry, KdfParams, VaultManifest, DEFAULT_CHUNK_SIZE_BYTES, FORMAT_VERSION,
+    FORMAT_VERSION_V2, MANIFEST_FILENAME, MANIFEST_FORMAT_ID, MANIFEST_FORMAT_ID_V2,
+    MIN_CHUNK_SIZE_BYTES,
 };
 pub use pipeline::{
     run_backup, scan_folder, BackupConfig, BackupResult, FolderScan, LocalDirSink,
     ManifestDelivery, PipelineEvent,
 };
 pub use restore::{
-    inspect_backup, inspect_backup_with_manifest, read_manifest, read_manifest_file,
-    restore_backup, restore_backup_with_manifest, verify_backup, verify_backup_with_manifest,
+    inspect_backup, inspect_backup_with_manifest, list_backup_files, matches_any_filter,
+    read_manifest, read_manifest_file, restore_backup, restore_backup_filtered,
+    restore_backup_with_manifest, verify_backup, verify_backup_with_manifest, ListedFile,
     LocalDirSource, RestoreEvent,
 };

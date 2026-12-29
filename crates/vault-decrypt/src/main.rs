@@ -1,10 +1,11 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use indicatif::{ProgressBar, ProgressStyle};
 use vault_core::{
-    inspect_backup_with_manifest, read_manifest_file, restore_backup_with_manifest,
+    inspect_backup_with_manifest, list_backup_files, read_manifest_file, restore_backup_filtered,
     verify_backup_with_manifest, RestoreEvent, MANIFEST_FILENAME,
 };
 use zeroize::Zeroizing;
@@ -13,7 +14,7 @@ use zeroize::Zeroizing;
 #[command(
     name = "vault-decrypt",
     version,
-    about = "Standalone offline decryption, verification, and restore CLI for VaultDrive backups"
+    about = "Standalone offline decryption, verification, listing, and single-chunk restore CLI for VaultDrive backups (v1 & v2)"
 )]
 struct Cli {
     /// Read passphrase from an environment variable instead of interactive prompt
@@ -40,21 +41,35 @@ enum Commands {
         #[arg(long)]
         no_decrypt: bool,
     },
-    /// Cryptographically verify manifest, all chunk SHA-256 digests, AES-256-GCM frames, and tar integrity
+    /// List archived files and show which exact chunk file(s) each file lives in (zero chunks needed on v2!)
+    List {
+        /// Directory containing chunks/manifest (optional for v2 when --manifest is provided; required for v1)
+        #[arg(short, long)]
+        input: Option<PathBuf>,
+
+        /// Optional glob or path-prefix filter(s), e.g. --filter "*.pdf" --filter "photos/2026/*"
+        #[arg(short, long = "filter", value_name = "PATTERN")]
+        filters: Vec<String>,
+    },
+    /// Cryptographically verify manifest, all chunk SHA-256 digests, AES-256-GCM frames, and file integrity
     Verify {
         /// Directory containing the encrypted chunk_*.vdrv files (and manifest.vdrv.json unless --manifest is given)
         #[arg(short, long)]
         input: PathBuf,
     },
-    /// Decrypt, verify, and restore all files into the output directory
+    /// Decrypt, verify, and restore either the full backup or only matching files (single-chunk random access on v2!)
     Restore {
-        /// Directory containing the encrypted chunk_*.vdrv files (and manifest.vdrv.json unless --manifest is given)
+        /// Directory containing the needed chunk_*.vdrv files (for v2 --filter, only the chunk(s) holding matched files are required!)
         #[arg(short, long)]
         input: PathBuf,
 
         /// Destination folder where restored files will be extracted
         #[arg(short, long)]
         output: PathBuf,
+
+        /// Restore only files matching these glob/prefix filter(s) (repeatable), e.g. --filter "docs/*.pdf"
+        #[arg(short, long = "filter", value_name = "PATTERN")]
+        filters: Vec<String>,
     },
 }
 
@@ -133,6 +148,12 @@ fn run(cli: Cli) -> Result<(), String> {
                     "  Encrypted Sz : {}",
                     human_bytes(meta.total_encrypted_bytes)
                 );
+                if !meta.files.is_empty() {
+                    println!(
+                        "  Random Access: Enabled ({} indexed files — use `list` and `restore --filter`)",
+                        meta.files.len()
+                    );
+                }
                 println!("  Chunks:");
                 for c in &meta.chunks {
                     println!(
@@ -143,6 +164,62 @@ fn run(cli: Cli) -> Result<(), String> {
                         &c.sha256_hex[..16.min(c.sha256_hex.len())]
                     );
                 }
+            }
+            Ok(())
+        }
+        Commands::List { input, filters } => {
+            let manifest_path = match (cli.manifest.as_deref(), input.as_deref()) {
+                (Some(m), _) => m.to_path_buf(),
+                (None, Some(dir)) => dir.join(MANIFEST_FILENAME),
+                (None, None) => {
+                    return Err("provide either --manifest <file> or --input <dir>".into());
+                }
+            };
+            let pass = obtain_passphrase(cli.passphrase_env.as_deref())?;
+            println!("Deriving key via Argon2id and reading file index...");
+
+            let (manifest, meta, files) =
+                list_backup_files(input.as_deref(), &manifest_path, &pass, &filters)
+                    .map_err(|e| e.to_string())?;
+
+            println!(
+                "\nBackup '{}' ({}, {} total files):",
+                meta.backup_name, manifest.format, meta.total_source_files
+            );
+
+            let mut required_chunks = BTreeSet::new();
+            let mut matched_bytes = 0u64;
+            for f in &files {
+                matched_bytes += f.original_size;
+                for c in &f.chunks {
+                    required_chunks.insert(c.clone());
+                }
+                let chunk_str = if f.chunks.is_empty() {
+                    "(0-byte file, no chunk needed)".to_string()
+                } else {
+                    f.chunks.join(", ")
+                };
+                println!(
+                    "  {:>10}  [{}]  {}",
+                    human_bytes(f.original_size),
+                    chunk_str,
+                    f.relative_path
+                );
+            }
+
+            println!(
+                "\nMatched {} file(s) ({}).",
+                files.len(),
+                human_bytes(matched_bytes)
+            );
+            if !required_chunks.is_empty() {
+                let list: Vec<String> = required_chunks.into_iter().collect();
+                println!(
+                    "Required chunk(s) to download ({} of {}): {}",
+                    list.len(),
+                    manifest.chunk_count,
+                    list.join(", ")
+                );
             }
             Ok(())
         }
@@ -197,32 +274,50 @@ fn run(cli: Cli) -> Result<(), String> {
             );
             Ok(())
         }
-        Commands::Restore { input, output } => {
+        Commands::Restore {
+            input,
+            output,
+            filters,
+        } => {
             let manifest_path = resolve_manifest_path(&input, cli.manifest.as_deref());
             let pass = obtain_passphrase(cli.passphrase_env.as_deref())?;
-            println!(
-                "Deriving key via Argon2id and restoring backup (manifest: {})...",
-                manifest_path.display()
-            );
+            if filters.is_empty() {
+                println!(
+                    "Deriving key via Argon2id and restoring full backup (manifest: {})...",
+                    manifest_path.display()
+                );
+            } else {
+                println!(
+                    "Deriving key via Argon2id and restoring filtered files {:?} (manifest: {})...",
+                    filters,
+                    manifest_path.display()
+                );
+            }
 
             let pb = ProgressBar::new(0);
+            let selective = !filters.is_empty();
             pb.set_style(
-                ProgressStyle::with_template(
-                    "{spinner:.green} [{bar:40.green/blue}] {pos}/{len} chunks  {msg}",
-                )
+                ProgressStyle::with_template(if selective {
+                    "{spinner:.green} {pos} file(s) restored  {msg}"
+                } else {
+                    "{spinner:.green} [{bar:40.green/blue}] {pos}/{len} chunks  {msg}"
+                })
                 .unwrap()
                 .progress_chars("=>-"),
             );
             let pb_clone = pb.clone();
 
-            let (_, meta, files_restored) = restore_backup_with_manifest(
+            let (_, meta, files_restored) = restore_backup_filtered(
                 &input,
                 &manifest_path,
                 &output,
                 &pass,
+                &filters,
                 move |ev| match ev {
                     RestoreEvent::ManifestDecrypted { metadata } => {
-                        pb_clone.set_length(metadata.chunks.len() as u64);
+                        if !selective {
+                            pb_clone.set_length(metadata.chunks.len() as u64);
+                        }
                         pb_clone.set_message(format!("Restoring '{}'...", metadata.backup_name));
                     }
                     RestoreEvent::ChunkVerified {
@@ -230,7 +325,9 @@ fn run(cli: Cli) -> Result<(), String> {
                         total_chunks,
                         encrypted_bytes,
                     } => {
-                        pb_clone.set_position((chunk_index + 1) as u64);
+                        if !selective {
+                            pb_clone.set_position((chunk_index + 1) as u64);
+                        }
                         pb_clone.set_message(format!(
                             "Chunk {}/{} verified ({})",
                             chunk_index + 1,
@@ -239,6 +336,9 @@ fn run(cli: Cli) -> Result<(), String> {
                         ));
                     }
                     RestoreEvent::FileRestored { relative_path, .. } => {
+                        if selective {
+                            pb_clone.inc(1);
+                        }
                         pb_clone.set_message(relative_path);
                     }
                 },
@@ -247,7 +347,7 @@ fn run(cli: Cli) -> Result<(), String> {
 
             pb.finish_with_message("Restore complete!");
             println!(
-                "RESTORED OK: {} files from '{}' into {}",
+                "RESTORED OK: {} file(s) from '{}' into {}",
                 files_restored,
                 meta.backup_name,
                 output.display()

@@ -58,7 +58,22 @@ Because VaultDrive runs locally on your PC without any third-party backend serve
 6. Click **Encrypt & Stream to Google Drive**.
    - *Tip:* You can switch Destination to **Local Folder (Offline Test)** to test the streaming chunk encryption and `vault-decrypt.exe` recovery immediately before setting up Google OAuth.
 
-## Offline Recovery with `vault-decrypt.exe`
+## Offline Recovery with `vault-decrypt.exe` (v2 Single-Chunk & Full Restore + v1 Compatible)
+
+### Single-File / Single-Chunk Restore (`v2` backups — download ONLY the chunk you need!)
+
+1. **Inspect your local manifest** (no chunks downloaded yet!) to find the exact chunk file(s) holding the file you want:
+   ```powershell
+   .\vault-decrypt.exe -m C:\Users\You\Documents\VaultDrive-Manifests\MyBackup.vdrv.json list --filter "*.pdf"
+   ```
+   VaultDrive prints the matching file(s) and the exact chunk filename(s) to download from Google Drive (for example, `chunk_000117.vdrv` out of 185 chunks).
+2. Download **only that chunk file** from Google Drive into a folder (e.g. `C:\TempChunks`) and run:
+   ```powershell
+   .\vault-decrypt.exe -m C:\Users\You\Documents\VaultDrive-Manifests\MyBackup.vdrv.json restore --input C:\TempChunks --output C:\Restored --filter "docs/tax_2026.pdf"
+   ```
+   `vault-decrypt.exe` seeks directly to the file's encrypted AES-256-GCM frames inside that single chunk, authenticates every frame, verifies the file's SHA-256, and writes only the requested file.
+
+### Full Folder Restore & Verification (`v1` & `v2` backups)
 
 Download the backup folder from Google Drive (containing `chunk_000001.vdrv`, `chunk_000002.vdrv`, ...) onto any machine, then run:
 
@@ -73,6 +88,8 @@ Download the backup folder from Google Drive (containing `chunk_000001.vdrv`, `c
 .\vault-decrypt.exe verify --input C:\Backups\MyBackup
 .\vault-decrypt.exe restore --input C:\Backups\MyBackup --output C:\Restored\MyFolder
 ```
+
+*(Note: `vault-decrypt.exe` automatically detects `vaultdrive-v1` vs `vaultdrive-v2` manifests, so all `v0.1.0` backups remain 100% compatible—and `--filter` also works on `v1` backups to extract only matching files without unpacking the rest to disk.)*
 
 ## Building & Running Tests Yourself
 

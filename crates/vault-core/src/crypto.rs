@@ -1,4 +1,6 @@
-use std::io::{self, Read, Write};
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -14,10 +16,10 @@ use zeroize::Zeroizing;
 
 use crate::error::{Result, VaultError};
 use crate::format::{
-    chunk_filename, BackupMetadata, ChunkHeader, ChunkRecord, CompressionMode, KdfParams,
-    VaultManifest, AES_GCM_TAG_LEN, CHUNK_HEADER_LEN, FRAME_FLAG_END_OF_CHUNK,
-    FRAME_FLAG_END_OF_STREAM, FRAME_FLAG_NORMAL, FRAME_HEADER_LEN, FRAME_OVERHEAD,
-    FRAME_PLAINTEXT_SIZE, MANIFEST_FORMAT_ID, MIN_CHUNK_SIZE_BYTES,
+    chunk_filename, BackupFormat, BackupMetadata, ChunkHeader, ChunkRecord, CompressionMode,
+    FileIndexEntry, KdfParams, VaultManifest, AES_GCM_TAG_LEN, CHUNK_HEADER_LEN, FORMAT_VERSION,
+    FORMAT_VERSION_V2, FRAME_FLAG_END_OF_CHUNK, FRAME_FLAG_END_OF_STREAM, FRAME_FLAG_NORMAL,
+    FRAME_HEADER_LEN, FRAME_OVERHEAD, FRAME_PLAINTEXT_SIZE, MIN_CHUNK_SIZE_BYTES,
 };
 
 /// 256-bit master key derived via Argon2id, automatically zeroized on drop.
@@ -90,7 +92,7 @@ pub fn frame_aad(
     plaintext_len: u32,
 ) -> [u8; 43] {
     let mut aad = [0u8; 43];
-    aad[0..8].copy_from_slice(&crate::format::CHUNK_MAGIC);
+    aad[0..8].copy_from_slice(&header.magic());
     aad[8] = header.version;
     aad[9] = header.flags;
     aad[10..26].copy_from_slice(&header.backup_id);
@@ -101,8 +103,30 @@ pub fn frame_aad(
     aad
 }
 
-/// Encrypt sensitive `BackupMetadata` into an authenticated `VaultManifest`.
+/// Encrypt sensitive `BackupMetadata` into an authenticated `VaultManifest` (v1 format).
 pub fn seal_manifest(
+    master_key: &MasterKey,
+    backup_id: [u8; 16],
+    kdf: KdfParams,
+    compression: CompressionMode,
+    chunk_size_limit: u64,
+    metadata: &BackupMetadata,
+) -> Result<VaultManifest> {
+    seal_manifest_for_format(
+        BackupFormat::V1TarStream,
+        master_key,
+        backup_id,
+        kdf,
+        compression,
+        chunk_size_limit,
+        metadata,
+    )
+}
+
+/// Encrypt sensitive `BackupMetadata` into an authenticated `VaultManifest` for v1 or v2.
+/// In v2, the serialized metadata JSON (including the full file index) is Zstd-compressed before AEAD encryption.
+pub fn seal_manifest_for_format(
+    format: BackupFormat,
     master_key: &MasterKey,
     backup_id: [u8; 16],
     kdf: KdfParams,
@@ -117,8 +141,20 @@ pub fn seal_manifest(
 
     let mut nonce_bytes = [0u8; 12];
     OsRng.fill_bytes(&mut nonce_bytes);
-    let aad = VaultManifest::metadata_aad(&backup_id, compression, chunk_size_limit, chunk_count);
-    let plaintext = serde_json::to_vec(metadata)?;
+    let aad = VaultManifest::metadata_aad_for_format(
+        format,
+        &backup_id,
+        compression,
+        chunk_size_limit,
+        chunk_count,
+    );
+    let raw_json = serde_json::to_vec(metadata)?;
+    let plaintext = match format {
+        BackupFormat::V1TarStream => raw_json,
+        BackupFormat::V2RandomAccess => {
+            zstd::encode_all(raw_json.as_slice(), 3).map_err(VaultError::Io)?
+        }
+    };
 
     let ciphertext = cipher
         .encrypt(
@@ -131,7 +167,7 @@ pub fn seal_manifest(
         .map_err(|_| VaultError::AuthenticationFailed)?;
 
     Ok(VaultManifest {
-        format: MANIFEST_FORMAT_ID.to_string(),
+        format: format.manifest_format_id().to_string(),
         backup_id: hex::encode(backup_id),
         cipher: "AES-256-GCM".to_string(),
         kdf,
@@ -143,14 +179,9 @@ pub fn seal_manifest(
     })
 }
 
-/// Decrypt and authenticate `BackupMetadata` from a `VaultManifest`.
+/// Decrypt and authenticate `BackupMetadata` from either a v1 or v2 `VaultManifest`.
 pub fn open_manifest(manifest: &VaultManifest, master_key: &MasterKey) -> Result<BackupMetadata> {
-    if manifest.format != MANIFEST_FORMAT_ID {
-        return Err(VaultError::InvalidFormat(format!(
-            "unsupported manifest format: {}",
-            manifest.format
-        )));
-    }
+    let format = manifest.backup_format()?;
     if manifest.cipher != "AES-256-GCM" {
         return Err(VaultError::InvalidFormat(format!(
             "unsupported cipher: {}",
@@ -172,7 +203,8 @@ pub fn open_manifest(manifest: &VaultManifest, master_key: &MasterKey) -> Result
     }
     let ciphertext =
         base64::engine::general_purpose::STANDARD.decode(&manifest.encrypted_metadata_b64)?;
-    let aad = VaultManifest::metadata_aad(
+    let aad = VaultManifest::metadata_aad_for_format(
+        format,
         &backup_id,
         manifest.compression,
         manifest.chunk_size_limit,
@@ -189,7 +221,14 @@ pub fn open_manifest(manifest: &VaultManifest, master_key: &MasterKey) -> Result
         )
         .map_err(|_| VaultError::AuthenticationFailed)?;
 
-    let metadata: BackupMetadata = serde_json::from_slice(&plaintext)?;
+    let json_bytes = match format {
+        BackupFormat::V1TarStream => plaintext,
+        BackupFormat::V2RandomAccess => {
+            zstd::decode_all(plaintext.as_slice()).map_err(VaultError::Io)?
+        }
+    };
+
+    let metadata: BackupMetadata = serde_json::from_slice(&json_bytes)?;
     if metadata.chunks.len() as u32 != manifest.chunk_count {
         return Err(VaultError::InvalidFormat(format!(
             "manifest chunk_count ({}) does not match encrypted metadata ({})",
@@ -249,12 +288,22 @@ struct ActiveChunk<W: ChunkUploadWriter> {
     writer: W,
 }
 
+/// Exact random-access position inside the encrypted chunk stream where the next written byte lands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamCursor {
+    pub chunk_index: u32,
+    pub frame_index: u64,
+    pub frame_offset: u64,
+    pub offset_in_frame: u32,
+}
+
 /// On-the-fly streaming encryptor implementing `std::io::Write`.
 ///
-/// Splits an arbitrary incoming byte stream (e.g. `tar` or `tar+zstd`) into authenticated
-/// 1 MiB AES-256-GCM frames packed into chunks strictly bounded by `chunk_size_limit`
+/// Splits an arbitrary incoming byte stream (e.g. v1 `tar` or v2 indexed file payloads) into
+/// authenticated 1 MiB AES-256-GCM frames packed into chunks strictly bounded by `chunk_size_limit`
 /// (default 500 MiB), streaming ciphertext straight into `ChunkSink` with ~1 MiB buffer RAM.
 pub struct ChunkedEncryptor<S: ChunkSink> {
+    format_version: u8,
     master_key: MasterKey,
     backup_id: [u8; 16],
     compression: CompressionMode,
@@ -280,12 +329,36 @@ impl<S: ChunkSink> ChunkedEncryptor<S> {
         cancel: Arc<AtomicBool>,
         progress: Option<Arc<dyn Fn(EncryptorProgress) + Send + Sync>>,
     ) -> Result<Self> {
+        Self::new_with_version(
+            FORMAT_VERSION,
+            master_key,
+            backup_id,
+            compression,
+            chunk_size_limit,
+            sink,
+            cancel,
+            progress,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_version(
+        format_version: u8,
+        master_key: MasterKey,
+        backup_id: [u8; 16],
+        compression: CompressionMode,
+        chunk_size_limit: u64,
+        sink: S,
+        cancel: Arc<AtomicBool>,
+        progress: Option<Arc<dyn Fn(EncryptorProgress) + Send + Sync>>,
+    ) -> Result<Self> {
         if chunk_size_limit < MIN_CHUNK_SIZE_BYTES {
             return Err(VaultError::InvalidConfig(format!(
                 "chunk_size_limit must be at least {MIN_CHUNK_SIZE_BYTES} bytes"
             )));
         }
         Ok(Self {
+            format_version,
             master_key,
             backup_id,
             compression,
@@ -300,6 +373,49 @@ impl<S: ChunkSink> ChunkedEncryptor<S> {
             total_archive_bytes: 0,
             total_encrypted_bytes: 0,
         })
+    }
+
+    /// Ensure space exists in the active frame for at least 1 incoming byte (flushing the current
+    /// frame or rolling to the next chunk if full) and return the exact `StreamCursor` where that
+    /// next byte will land.
+    ///
+    /// Call this ONLY immediately before writing at least 1 byte.
+    pub fn prepare_next_write_cursor(&mut self) -> Result<StreamCursor> {
+        self.check_cancelled()?;
+        self.ensure_active_chunk()?;
+
+        let max_pt = self.max_plaintext_for_current_frame();
+        if self.pending_plaintext.len() == max_pt {
+            let active_bytes = self.active_chunk.as_ref().unwrap().bytes_emitted;
+            let after_this =
+                active_bytes + (self.pending_plaintext.len() + FRAME_OVERHEAD) as u64;
+            let can_fit_another =
+                self.chunk_size_limit.saturating_sub(after_this) >= (FRAME_OVERHEAD + 1) as u64;
+
+            if can_fit_another {
+                self.flush_pending_frame(FRAME_FLAG_NORMAL)?;
+            } else {
+                self.flush_pending_frame(FRAME_FLAG_END_OF_CHUNK)?;
+                self.finish_active_chunk()?;
+                self.open_next_chunk()?;
+            }
+        }
+
+        let active = self.active_chunk.as_ref().unwrap();
+        Ok(StreamCursor {
+            chunk_index: active.chunk_index,
+            frame_index: active.frame_index,
+            frame_offset: active.bytes_emitted,
+            offset_in_frame: self.pending_plaintext.len() as u32,
+        })
+    }
+
+    /// Returns the 0-based index of the currently active chunk (valid after any write).
+    pub fn active_chunk_index(&self) -> u32 {
+        self.active_chunk
+            .as_ref()
+            .map(|c| c.chunk_index)
+            .unwrap_or(0)
     }
 
     fn check_cancelled(&self) -> Result<()> {
@@ -325,7 +441,12 @@ impl<S: ChunkSink> ChunkedEncryptor<S> {
             });
         }
 
-        let header = ChunkHeader::new(self.compression, self.backup_id, chunk_index);
+        let header = ChunkHeader::new_with_version(
+            self.format_version,
+            self.compression,
+            self.backup_id,
+            chunk_index,
+        );
         let header_bytes = header.to_bytes();
 
         let chunk_key = self
@@ -530,6 +651,7 @@ pub trait ChunkSource {
 /// chunk headers, frame AAD, and end-of-chunk/end-of-stream authentication flags.
 pub struct ChunkedDecryptor<Src: ChunkSource> {
     master_key: MasterKey,
+    expected_version: u8,
     expected_backup_id: [u8; 16],
     expected_compression: CompressionMode,
     chunks: Vec<ChunkRecord>,
@@ -560,6 +682,7 @@ impl<Src: ChunkSource> ChunkedDecryptor<Src> {
         source: Src,
         on_chunk_verified: Option<Box<dyn Fn(u32, u64)>>,
     ) -> Result<Self> {
+        let expected_version = manifest.backup_format()?.chunk_version();
         let expected_backup_id = manifest.decode_backup_id()?;
         if metadata.chunks.is_empty() {
             return Err(VaultError::InvalidFormat(
@@ -568,6 +691,7 @@ impl<Src: ChunkSource> ChunkedDecryptor<Src> {
         }
         Ok(Self {
             master_key,
+            expected_version,
             expected_backup_id,
             expected_compression: manifest.compression,
             chunks: metadata.chunks.clone(),
@@ -607,6 +731,15 @@ impl<Src: ChunkSource> ChunkedDecryptor<Src> {
         })?;
 
         let header = ChunkHeader::from_bytes(&header_bytes)?;
+        if header.version != self.expected_version {
+            return Err(VaultError::IntegrityMismatch {
+                chunk_index: record.index,
+                details: format!(
+                    "chunk format version {} does not match manifest version {}",
+                    header.version, self.expected_version
+                ),
+            });
+        }
         if header.backup_id != self.expected_backup_id {
             return Err(VaultError::IntegrityMismatch {
                 chunk_index: record.index,
@@ -802,6 +935,259 @@ impl<Src: ChunkSource> Read for ChunkedDecryptor<Src> {
                 .read_next_frame()
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
             if !got_frame {
+                return Ok(0);
+            }
+        }
+    }
+}
+
+/// Random-access authenticated reader for extracting a single `FileIndexEntry` from a v2 backup
+/// by opening and seeking ONLY the chunk(s) `entry.start_chunk..=entry.end_chunk`.
+pub struct RandomAccessFileReader {
+    chunks_dir: PathBuf,
+    master_key: MasterKey,
+    expected_backup_id: [u8; 16],
+    expected_compression: CompressionMode,
+    end_chunk: u32,
+    current_chunk: u32,
+    active: Option<ActiveSeekChunk>,
+    remaining_stored: u64,
+    skip_in_next_frame: usize,
+    plaintext_buf: Vec<u8>,
+    plaintext_offset: usize,
+}
+
+struct ActiveSeekChunk {
+    header: ChunkHeader,
+    cipher: Aes256Gcm,
+    frame_index: u64,
+    reader: BufReader<File>,
+}
+
+impl RandomAccessFileReader {
+    pub fn open(
+        chunks_dir: &Path,
+        master_key: MasterKey,
+        manifest: &VaultManifest,
+        entry: &FileIndexEntry,
+    ) -> Result<Self> {
+        let expected_backup_id = manifest.decode_backup_id()?;
+        let mut reader = Self {
+            chunks_dir: chunks_dir.to_path_buf(),
+            master_key,
+            expected_backup_id,
+            expected_compression: manifest.compression,
+            end_chunk: entry.end_chunk,
+            current_chunk: entry.start_chunk,
+            active: None,
+            remaining_stored: entry.stored_size,
+            skip_in_next_frame: entry.offset_in_frame as usize,
+            plaintext_buf: Vec::new(),
+            plaintext_offset: 0,
+        };
+
+        if entry.stored_size > 0 {
+            reader.open_chunk_at(
+                entry.start_chunk,
+                entry.start_frame_index,
+                entry.start_frame_offset,
+            )?;
+        }
+        Ok(reader)
+    }
+
+    fn open_chunk_at(
+        &mut self,
+        chunk_index: u32,
+        frame_index: u64,
+        frame_offset: u64,
+    ) -> Result<()> {
+        let fname = chunk_filename(chunk_index);
+        let path = self.chunks_dir.join(&fname);
+        let mut file = File::open(&path).map_err(|e| VaultError::IntegrityMismatch {
+            chunk_index,
+            details: format!(
+                "required chunk '{fname}' not found in {} ({e}) — download '{fname}' from Google Drive",
+                self.chunks_dir.display()
+            ),
+        })?;
+
+        let mut header_bytes = [0u8; CHUNK_HEADER_LEN];
+        file.read_exact(&mut header_bytes).map_err(|_| {
+            VaultError::IntegrityMismatch {
+                chunk_index,
+                details: format!("truncated header in chunk '{fname}'"),
+            }
+        })?;
+
+        let header = ChunkHeader::from_bytes(&header_bytes)?;
+        if header.version != FORMAT_VERSION_V2 {
+            return Err(VaultError::IntegrityMismatch {
+                chunk_index,
+                details: format!("expected v2 chunk header, found v{}", header.version),
+            });
+        }
+        if header.backup_id != self.expected_backup_id {
+            return Err(VaultError::IntegrityMismatch {
+                chunk_index,
+                details: format!("chunk '{fname}' backup_id does not match manifest"),
+            });
+        }
+        if header.chunk_index != chunk_index {
+            return Err(VaultError::IntegrityMismatch {
+                chunk_index,
+                details: format!(
+                    "chunk '{fname}' header index {} does not match expected {chunk_index}",
+                    header.chunk_index
+                ),
+            });
+        }
+        if header.compression()? != self.expected_compression {
+            return Err(VaultError::IntegrityMismatch {
+                chunk_index,
+                details: format!("chunk '{fname}' compression flag does not match manifest"),
+            });
+        }
+
+        if frame_offset < CHUNK_HEADER_LEN as u64 {
+            return Err(VaultError::InvalidFormat(format!(
+                "invalid start_frame_offset {frame_offset} in chunk '{fname}'"
+            )));
+        }
+        file.seek(SeekFrom::Start(frame_offset))?;
+
+        let chunk_key = self
+            .master_key
+            .derive_chunk_key(&self.expected_backup_id, chunk_index);
+        let cipher = Aes256Gcm::new_from_slice(&*chunk_key)
+            .map_err(|_| VaultError::InvalidConfig("invalid chunk key length".to_string()))?;
+
+        self.current_chunk = chunk_index;
+        self.active = Some(ActiveSeekChunk {
+            header,
+            cipher,
+            frame_index,
+            reader: BufReader::with_capacity(256 * 1024, file),
+        });
+        Ok(())
+    }
+
+    fn read_next_frame(&mut self) -> Result<bool> {
+        if self.remaining_stored == 0 {
+            return Ok(false);
+        }
+        if self.active.is_none() {
+            let next_idx = self.current_chunk + 1;
+            if next_idx > self.end_chunk {
+                return Err(VaultError::IntegrityMismatch {
+                    chunk_index: self.current_chunk,
+                    details: "file payload exceeded indexed end_chunk boundary".into(),
+                });
+            }
+            self.open_chunk_at(next_idx, 0, CHUNK_HEADER_LEN as u64)?;
+        }
+
+        let active = self.active.as_mut().unwrap();
+        let mut frame_hdr = [0u8; FRAME_HEADER_LEN];
+        active.reader.read_exact(&mut frame_hdr).map_err(|_| {
+            VaultError::IntegrityMismatch {
+                chunk_index: active.header.chunk_index,
+                details: "unexpected EOF while reading frame header during random-access restore"
+                    .into(),
+            }
+        })?;
+
+        let pt_len = u32::from_be_bytes([frame_hdr[0], frame_hdr[1], frame_hdr[2], frame_hdr[3]]);
+        let frame_flags = frame_hdr[4];
+        if pt_len as usize > FRAME_PLAINTEXT_SIZE {
+            return Err(VaultError::InvalidFormat(format!(
+                "frame plaintext length {pt_len} exceeds maximum {FRAME_PLAINTEXT_SIZE}"
+            )));
+        }
+
+        let ct_len = pt_len as usize + AES_GCM_TAG_LEN;
+        let mut ct = vec![0u8; ct_len];
+        active.reader.read_exact(&mut ct).map_err(|_| {
+            VaultError::IntegrityMismatch {
+                chunk_index: active.header.chunk_index,
+                details: "unexpected EOF while reading frame payload during random-access restore"
+                    .into(),
+            }
+        })?;
+
+        let nonce_bytes = frame_nonce(active.header.chunk_index, active.frame_index);
+        let aad = frame_aad(&active.header, active.frame_index, frame_flags, pt_len);
+        let plaintext = active
+            .cipher
+            .decrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload { msg: &ct, aad: &aad },
+            )
+            .map_err(|_| VaultError::AuthenticationFailed)?;
+        active.frame_index += 1;
+
+        if self.skip_in_next_frame > plaintext.len() {
+            return Err(VaultError::IntegrityMismatch {
+                chunk_index: active.header.chunk_index,
+                details: "file offset_in_frame exceeds decrypted frame size".into(),
+            });
+        }
+        let start = self.skip_in_next_frame;
+        self.skip_in_next_frame = 0;
+        let avail = plaintext.len() - start;
+        let take = (avail as u64).min(self.remaining_stored) as usize;
+        self.remaining_stored -= take as u64;
+
+        match frame_flags {
+            FRAME_FLAG_NORMAL => {}
+            FRAME_FLAG_END_OF_CHUNK => {
+                // Close current chunk; if remaining_stored > 0, next iteration opens current_chunk + 1 at frame 0.
+                self.active = None;
+            }
+            FRAME_FLAG_END_OF_STREAM => {
+                self.active = None;
+                if self.remaining_stored > 0 {
+                    return Err(VaultError::IntegrityMismatch {
+                        chunk_index: self.current_chunk,
+                        details: "reached END_OF_STREAM before indexed file payload finished".into(),
+                    });
+                }
+            }
+            other => {
+                return Err(VaultError::InvalidFormat(format!(
+                    "unknown frame flags: 0x{other:02x}"
+                )));
+            }
+        }
+
+        self.plaintext_buf = plaintext[start..start + take].to_vec();
+        self.plaintext_offset = 0;
+        Ok(true)
+    }
+}
+
+impl Read for RandomAccessFileReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.plaintext_offset < self.plaintext_buf.len() {
+                let avail = self.plaintext_buf.len() - self.plaintext_offset;
+                let take = avail.min(out.len());
+                out[..take].copy_from_slice(
+                    &self.plaintext_buf[self.plaintext_offset..self.plaintext_offset + take],
+                );
+                self.plaintext_offset += take;
+                return Ok(take);
+            }
+            if self.remaining_stored == 0 {
+                return Ok(0);
+            }
+            let got = self
+                .read_next_frame()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            if !got {
                 return Ok(0);
             }
         }

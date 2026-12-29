@@ -3,14 +3,23 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VaultError};
 
-/// 8-byte magic header identifying a VaultDrive v1 encrypted chunk.
+/// 8-byte magic header identifying a VaultDrive v1 encrypted chunk (tar stream).
 pub const CHUNK_MAGIC: [u8; 8] = *b"VDRV0001";
 
-/// Current binary wire format version.
+/// 8-byte magic header identifying a VaultDrive v2 encrypted chunk (random-access indexed files).
+pub const CHUNK_MAGIC_V2: [u8; 8] = *b"VDRV0002";
+
+/// Legacy v1 binary wire format version.
 pub const FORMAT_VERSION: u8 = 1;
 
-/// Manifest format identifier string.
+/// Current v2 random-access binary wire format version.
+pub const FORMAT_VERSION_V2: u8 = 2;
+
+/// Legacy v1 manifest format identifier string.
 pub const MANIFEST_FORMAT_ID: &str = "vaultdrive-v1";
+
+/// Current v2 random-access manifest format identifier string.
+pub const MANIFEST_FORMAT_ID_V2: &str = "vaultdrive-v2";
 
 /// Manifest file name stored alongside encrypted chunks.
 pub const MANIFEST_FILENAME: &str = "manifest.vdrv.json";
@@ -36,7 +45,7 @@ pub const FRAME_OVERHEAD: usize = FRAME_HEADER_LEN + AES_GCM_TAG_LEN;
 /// Fixed chunk header length in bytes.
 pub const CHUNK_HEADER_LEN: usize = 32;
 
-/// Chunk header flag: payload stream is Zstd-compressed tar.
+/// Chunk header flag: payload stream uses Zstd compression (monolithic in v1, per-file in v2).
 pub const CHUNK_FLAG_ZSTD: u8 = 0x01;
 
 /// Frame flag: normal interior frame.
@@ -48,7 +57,42 @@ pub const FRAME_FLAG_END_OF_CHUNK: u8 = 0x01;
 /// Frame flag: final authenticated frame of the entire backup stream.
 pub const FRAME_FLAG_END_OF_STREAM: u8 = 0x02;
 
-/// Supported compression modes for the tar stream prior to encryption.
+/// VaultDrive archive format version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupFormat {
+    /// v1: monolithic tar stream (+ optional monolithic Zstd) sliced into encrypted chunks.
+    V1TarStream,
+    /// v2: per-file independent payloads with encrypted manifest byte/frame index for single-chunk random access.
+    V2RandomAccess,
+}
+
+impl BackupFormat {
+    pub fn chunk_version(self) -> u8 {
+        match self {
+            BackupFormat::V1TarStream => FORMAT_VERSION,
+            BackupFormat::V2RandomAccess => FORMAT_VERSION_V2,
+        }
+    }
+
+    pub fn manifest_format_id(self) -> &'static str {
+        match self {
+            BackupFormat::V1TarStream => MANIFEST_FORMAT_ID,
+            BackupFormat::V2RandomAccess => MANIFEST_FORMAT_ID_V2,
+        }
+    }
+
+    pub fn from_manifest_id(id: &str) -> Result<Self> {
+        match id {
+            MANIFEST_FORMAT_ID => Ok(BackupFormat::V1TarStream),
+            MANIFEST_FORMAT_ID_V2 => Ok(BackupFormat::V2RandomAccess),
+            other => Err(VaultError::InvalidFormat(format!(
+                "unsupported manifest format: {other}"
+            ))),
+        }
+    }
+}
+
+/// Supported compression modes for archived payloads prior to encryption.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CompressionMode {
@@ -133,17 +177,34 @@ pub struct ChunkHeader {
 
 impl ChunkHeader {
     pub fn new(compression: CompressionMode, backup_id: [u8; 16], chunk_index: u32) -> Self {
+        Self::new_with_version(FORMAT_VERSION, compression, backup_id, chunk_index)
+    }
+
+    pub fn new_with_version(
+        version: u8,
+        compression: CompressionMode,
+        backup_id: [u8; 16],
+        chunk_index: u32,
+    ) -> Self {
         Self {
-            version: FORMAT_VERSION,
+            version,
             flags: compression.chunk_flags(),
             backup_id,
             chunk_index,
         }
     }
 
+    pub fn magic(&self) -> [u8; 8] {
+        match self.version {
+            FORMAT_VERSION => CHUNK_MAGIC,
+            FORMAT_VERSION_V2 => CHUNK_MAGIC_V2,
+            _ => CHUNK_MAGIC,
+        }
+    }
+
     pub fn to_bytes(&self) -> [u8; CHUNK_HEADER_LEN] {
         let mut buf = [0u8; CHUNK_HEADER_LEN];
-        buf[0..8].copy_from_slice(&CHUNK_MAGIC);
+        buf[0..8].copy_from_slice(&self.magic());
         buf[8] = self.version;
         buf[9] = self.flags;
         buf[10..12].copy_from_slice(&[0u8; 2]);
@@ -153,16 +214,20 @@ impl ChunkHeader {
     }
 
     pub fn from_bytes(buf: &[u8; CHUNK_HEADER_LEN]) -> Result<Self> {
-        if buf[0..8] != CHUNK_MAGIC {
-            return Err(VaultError::InvalidFormat(
-                "chunk header magic mismatch (not a VaultDrive chunk)".to_string(),
-            ));
-        }
         let version = buf[8];
-        if version != FORMAT_VERSION {
-            return Err(VaultError::InvalidFormat(format!(
-                "unsupported chunk format version: {version}"
-            )));
+        let expected_magic = match version {
+            FORMAT_VERSION => CHUNK_MAGIC,
+            FORMAT_VERSION_V2 => CHUNK_MAGIC_V2,
+            other => {
+                return Err(VaultError::InvalidFormat(format!(
+                    "unsupported chunk format version: {other}"
+                )));
+            }
+        };
+        if buf[0..8] != expected_magic {
+            return Err(VaultError::InvalidFormat(
+                "chunk header magic mismatch (not a valid VaultDrive chunk)".to_string(),
+            ));
         }
         let flags = buf[9];
         let _ = CompressionMode::from_chunk_flags(flags)?;
@@ -207,6 +272,10 @@ pub struct VaultManifest {
 }
 
 impl VaultManifest {
+    pub fn backup_format(&self) -> Result<BackupFormat> {
+        BackupFormat::from_manifest_id(&self.format)
+    }
+
     pub fn decode_backup_id(&self) -> Result<[u8; 16]> {
         let bytes = hex::decode(&self.backup_id)?;
         bytes.try_into().map_err(|_| {
@@ -221,8 +290,28 @@ impl VaultManifest {
         chunk_size_limit: u64,
         chunk_count: u32,
     ) -> Vec<u8> {
+        Self::metadata_aad_for_format(
+            BackupFormat::V1TarStream,
+            backup_id,
+            compression,
+            chunk_size_limit,
+            chunk_count,
+        )
+    }
+
+    pub fn metadata_aad_for_format(
+        format: BackupFormat,
+        backup_id: &[u8; 16],
+        compression: CompressionMode,
+        chunk_size_limit: u64,
+        chunk_count: u32,
+    ) -> Vec<u8> {
+        let prefix: &[u8] = match format {
+            BackupFormat::V1TarStream => b"vaultdrive-v1-manifest|",
+            BackupFormat::V2RandomAccess => b"vaultdrive-v2-manifest|",
+        };
         let mut aad = Vec::with_capacity(64);
-        aad.extend_from_slice(b"vaultdrive-v1-manifest|");
+        aad.extend_from_slice(prefix);
         aad.extend_from_slice(backup_id);
         aad.push(compression.chunk_flags());
         aad.extend_from_slice(&chunk_size_limit.to_be_bytes());
@@ -242,6 +331,40 @@ pub struct ChunkRecord {
     pub drive_file_id: Option<String>,
 }
 
+/// Random-access file location entry stored encrypted inside v2 manifests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileIndexEntry {
+    pub relative_path: String,
+    pub original_size: u64,
+    pub stored_size: u64,
+    pub sha256_hex: String,
+    pub compression: CompressionMode,
+    pub start_chunk: u32,
+    pub end_chunk: u32,
+    pub start_frame_index: u64,
+    pub start_frame_offset: u64,
+    pub offset_in_frame: u32,
+}
+
+impl FileIndexEntry {
+    /// Returns the minimal list of 0-based chunk indices needed to restore this single file.
+    pub fn required_chunks(&self) -> Vec<u32> {
+        if self.stored_size == 0 {
+            Vec::new()
+        } else {
+            (self.start_chunk..=self.end_chunk).collect()
+        }
+    }
+
+    /// Returns the human-readable chunk filenames needed to restore this single file.
+    pub fn required_chunk_filenames(&self) -> Vec<String> {
+        self.required_chunks()
+            .into_iter()
+            .map(chunk_filename)
+            .collect()
+    }
+}
+
 /// Sensitive backup metadata stored AEAD-encrypted inside `VaultManifest`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupMetadata {
@@ -253,4 +376,10 @@ pub struct BackupMetadata {
     pub total_archive_bytes: u64,
     pub total_encrypted_bytes: u64,
     pub chunks: Vec<ChunkRecord>,
+    /// Empty & populated directory paths (populated in `vaultdrive-v2`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub directories: Vec<String>,
+    /// Per-file random-access offset & integrity index (populated in `vaultdrive-v2`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileIndexEntry>,
 }

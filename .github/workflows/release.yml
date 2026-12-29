@@ -22,6 +22,9 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
       - name: Run unit and integration tests
         run: cargo test -p vault-core -p vault-gdrive -p vault-decrypt
 
@@ -49,8 +52,8 @@ jobs:
             Native Windows x86_64 build of VaultDrive.
 
             ### Included Binaries (Zero External Dependencies)
-            - **vault-uploader.exe**: Native Windows desktop GUI for on-the-fly streaming AES-256-GCM + Argon2id + HKDF-SHA256 folder encryption in 500 MiB chunks straight to Google Drive (OAuth 2.0 PKCE + Windows DPAPI, local-only or cloud manifest options, optional Zstd compression, zero temp files).
-            - **vault-decrypt.exe**: Standalone offline CLI for `info`, `verify`, and `restore` (supports `--manifest` for locally stored manifests).
+            - **vault-uploader.exe**: Native Windows desktop GUI using the **v2 random-access indexed format** (on-the-fly streaming AES-256-GCM + Argon2id + HKDF-SHA256 in 500 MiB chunks straight to Google Drive, OAuth 2.0 PKCE + Windows DPAPI, local-only or cloud manifest options, per-file Zstd compression, zero temp files).
+            - **vault-decrypt.exe**: Standalone offline CLI supporting both **v2** (manifest-only `list`, single-chunk random-access `restore --filter`, full `verify`/`restore`) and **v1** (`v0.1.0` backups remain 100% compatible).
             - **SHA256SUMS.txt**: SHA-256 checksums for both executables.
           files: |
             target/x86_64-pc-windows-msvc/release/vault-uploader.exe

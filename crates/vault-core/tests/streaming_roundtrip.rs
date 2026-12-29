@@ -253,3 +253,193 @@ fn local_only_manifest_never_writes_to_sink_and_restores_separately() {
     assert_eq!(restored, 5);
     assert_trees_equal(src_dir.path(), restore_dir.path());
 }
+
+#[test]
+fn v2_single_chunk_and_cross_chunk_random_access_restore() {
+    let src_dir = TempDir::new().unwrap();
+    let all_chunks_dir = TempDir::new().unwrap();
+    let manifest_dir = TempDir::new().unwrap();
+
+    fs::create_dir_all(src_dir.path().join("alpha")).unwrap();
+    fs::create_dir_all(src_dir.path().join("middle")).unwrap();
+    fs::create_dir_all(src_dir.path().join("zeta")).unwrap();
+
+    // Deterministic incompressible payloads forcing a 5+ chunk layout at 1 MiB chunk limit.
+    let mut rng = StdRng::seed_from_u64(0x1234_ABCD_9876_5432);
+    let mut pad1 = vec![0u8; 1_400_000];
+    rng.fill_bytes(&mut pad1);
+    fs::write(src_dir.path().join("alpha/01_pad.bin"), &pad1).unwrap();
+
+    let mut span_file = vec![0u8; 1_500_000];
+    rng.fill_bytes(&mut span_file);
+    fs::write(src_dir.path().join("middle/02_spanning.bin"), &span_file).unwrap();
+
+    let mut pad2 = vec![0u8; 1_200_000];
+    rng.fill_bytes(&mut pad2);
+    fs::write(src_dir.path().join("middle/03_pad2.bin"), &pad2).unwrap();
+
+    // Small file sitting late in the backup (in a later chunk by itself or with neighbors).
+    let target_bytes = b"Exact single-chunk random-access target file content!\n".repeat(400);
+    fs::write(src_dir.path().join("zeta/needle.txt"), &target_bytes).unwrap();
+
+    let manifest_path = manifest_dir.path().join("v2_random.vdrv.json");
+    let pass = "RandomAccessV2Pass!99";
+    let mut cfg = BackupConfig::new(src_dir.path().to_path_buf(), pass.into());
+    cfg.chunk_size_limit = 1024 * 1024; // 1 MiB chunks
+    cfg.compression = CompressionMode::Zstd;
+    cfg.format = vault_core::BackupFormat::V2RandomAccess;
+    cfg.manifest_delivery = vault_core::ManifestDelivery::LocalOnly(manifest_path.clone());
+    cfg.kdf_override = Some(TEST_KDF);
+
+    let sink = LocalDirSink::new(all_chunks_dir.path().to_path_buf()).unwrap();
+    let res = run_backup(&cfg, sink, Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    assert!(
+        res.metadata.chunks.len() >= 4,
+        "expected >= 4 chunks, got {}",
+        res.metadata.chunks.len()
+    );
+
+    // 1. List files using ONLY the manifest (NO chunks directory passed!).
+    let (_, _, listed) = vault_core::list_backup_files(
+        None,
+        &manifest_path,
+        pass,
+        &["zeta/needle.txt".to_string()],
+    )
+    .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].relative_path, "zeta/needle.txt");
+    assert!(
+        listed[0].chunks.len() < res.metadata.chunks.len(),
+        "needle.txt should require strictly fewer chunks than the entire backup"
+    );
+
+    // 2. Copy ONLY the required chunk(s) for `zeta/needle.txt` into an isolated directory.
+    let single_chunk_dir = TempDir::new().unwrap();
+    for cname in &listed[0].chunks {
+        fs::copy(all_chunks_dir.path().join(cname), single_chunk_dir.path().join(cname)).unwrap();
+    }
+
+    // Restore ONLY `zeta/needle.txt` without any of the earlier chunks present!
+    let out_single = TempDir::new().unwrap();
+    let (_, _, count) = vault_core::restore_backup_filtered(
+        single_chunk_dir.path(),
+        &manifest_path,
+        out_single.path(),
+        pass,
+        &["*needle.txt".to_string()],
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(
+        fs::read(out_single.path().join("zeta/needle.txt")).unwrap(),
+        target_bytes
+    );
+
+    // 3. Test cross-chunk-boundary file (`middle/02_spanning.bin`) with ONLY its chunks present!
+    let (_, _, span_list) = vault_core::list_backup_files(
+        None,
+        &manifest_path,
+        pass,
+        &["middle/02_spanning.bin".to_string()],
+    )
+    .unwrap();
+    assert!(span_list[0].chunks.len() >= 2, "02_spanning.bin should span >= 2 chunks");
+    let span_chunk_dir = TempDir::new().unwrap();
+    for cname in &span_list[0].chunks {
+        fs::copy(all_chunks_dir.path().join(cname), span_chunk_dir.path().join(cname)).unwrap();
+    }
+    let out_span = TempDir::new().unwrap();
+    let (_, _, span_count) = vault_core::restore_backup_filtered(
+        span_chunk_dir.path(),
+        &manifest_path,
+        out_span.path(),
+        pass,
+        &["middle/02_spanning.bin".to_string()],
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(span_count, 1);
+    assert_eq!(
+        fs::read(out_span.path().join("middle/02_spanning.bin")).unwrap(),
+        span_file
+    );
+
+    // 4. Attempting to restore a file whose chunk is NOT present must fail cleanly naming the chunk.
+    let out_missing = TempDir::new().unwrap();
+    let err = vault_core::restore_backup_filtered(
+        single_chunk_dir.path(),
+        &manifest_path,
+        out_missing.path(),
+        pass,
+        &["alpha/01_pad.bin".to_string()],
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("chunk_000001.vdrv"),
+        "expected missing chunk name in error, got: {err}"
+    );
+
+    // 5. Tampering with a byte inside the target chunk must fail AEAD auth and leave no partial output file!
+    let target_chunk_path = single_chunk_dir.path().join(&listed[0].chunks[0]);
+    let mut bytes = fs::read(&target_chunk_path).unwrap();
+    let last_idx = bytes.len() - 10;
+    bytes[last_idx] ^= 0xFF;
+    fs::write(&target_chunk_path, &bytes).unwrap();
+    let out_tamper = TempDir::new().unwrap();
+    assert!(vault_core::restore_backup_filtered(
+        single_chunk_dir.path(),
+        &manifest_path,
+        out_tamper.path(),
+        pass,
+        &["zeta/needle.txt".to_string()],
+        |_| {},
+    )
+    .is_err());
+    assert!(!out_tamper.path().join("zeta/needle.txt").exists());
+}
+
+#[test]
+fn v1_legacy_backup_remains_fully_compatible_including_filtered_restore() {
+    let src_dir = TempDir::new().unwrap();
+    let vault_dir = TempDir::new().unwrap();
+    let full_restore_dir = TempDir::new().unwrap();
+    let filtered_restore_dir = TempDir::new().unwrap();
+
+    populate_sample_tree(src_dir.path());
+
+    let pass = "LegacyV1BackupPass!2026";
+    let mut cfg = BackupConfig::new(src_dir.path().to_path_buf(), pass.into());
+    cfg.format = vault_core::BackupFormat::V1TarStream;
+    cfg.chunk_size_limit = 2 * 1024 * 1024;
+    cfg.compression = CompressionMode::Zstd;
+    cfg.kdf_override = Some(TEST_KDF);
+
+    let sink = LocalDirSink::new(vault_dir.path().to_path_buf()).unwrap();
+    let res = run_backup(&cfg, sink, Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    assert_eq!(res.manifest.format, vault_core::MANIFEST_FORMAT_ID);
+
+    // Full verify + full restore on v1
+    let (_, _, verified) = verify_backup(vault_dir.path(), pass, |_| {}).unwrap();
+    assert_eq!(verified, 5);
+    let (_, _, restored) = restore_backup(vault_dir.path(), full_restore_dir.path(), pass, |_| {}).unwrap();
+    assert_eq!(restored, 5);
+    assert_trees_equal(src_dir.path(), full_restore_dir.path());
+
+    // Filtered restore on v1 (extracts only matching file)
+    let manifest_path = vault_dir.path().join(MANIFEST_FILENAME);
+    let (_, _, filtered_count) = vault_core::restore_backup_filtered(
+        vault_dir.path(),
+        &manifest_path,
+        filtered_restore_dir.path(),
+        pass,
+        &["docs/*.json".to_string()],
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(filtered_count, 1);
+    assert!(filtered_restore_dir.path().join("docs/nested/notes.json").is_file());
+    assert!(!filtered_restore_dir.path().join("media/random_a.bin").exists());
+}

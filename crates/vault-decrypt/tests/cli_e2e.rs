@@ -116,3 +116,80 @@ fn cli_separate_local_manifest_verify_and_restore() {
         b"split-knowledge backup payload"
     );
 }
+
+#[test]
+fn cli_v2_list_and_single_chunk_filtered_restore() {
+    let src = TempDir::new().unwrap();
+    let all_chunks = TempDir::new().unwrap();
+    let manifest_dir = TempDir::new().unwrap();
+    let partial_chunks = TempDir::new().unwrap();
+    let restored = TempDir::new().unwrap();
+
+    fs::create_dir_all(src.path().join("a")).unwrap();
+    fs::create_dir_all(src.path().join("z")).unwrap();
+    // Incompressible pattern (pseudo-random via LCG) so a/big.bin fills chunk 1 & 2, pushing z/pickme.txt to chunk 2+.
+    let mut big = vec![0u8; 2_200_000];
+    let mut s: u64 = 0x9E37_79B9_7F4A_7C15;
+    for b in &mut big {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+        *b = (s >> 56) as u8;
+    }
+    fs::write(src.path().join("a/big.bin"), &big).unwrap();
+    fs::write(src.path().join("z/pickme.txt"), b"found in single chunk via CLI!").unwrap();
+
+    let manifest_file = manifest_dir.path().join("v2_cli.vdrv.json");
+    let passphrase = "CliV2RandomPass!88";
+    let mut cfg = BackupConfig::new(src.path().to_path_buf(), passphrase.into());
+    cfg.chunk_size_limit = 1024 * 1024;
+    cfg.manifest_delivery = vault_core::ManifestDelivery::LocalOnly(manifest_file.clone());
+    cfg.kdf_override = Some((8 * 1024, 1, 1));
+
+    let sink = LocalDirSink::new(all_chunks.path().to_path_buf()).unwrap();
+    let res = run_backup(&cfg, sink, Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    assert!(res.metadata.chunks.len() >= 3);
+
+    let bin = env!("CARGO_BIN_EXE_vault-decrypt");
+
+    // 1. Run `vault-decrypt -m <manifest> list --filter "z/*"` with ZERO chunks provided!
+    let out = Command::new(bin)
+        .env("VD_TEST_PASS", passphrase)
+        .args(["--passphrase-env", "VD_TEST_PASS", "--manifest"])
+        .arg(&manifest_file)
+        .args(["list", "--filter", "z/*"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "list failed: {}", String::from_utf8_lossy(&out.stderr));
+    let list_stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(list_stdout.contains("z/pickme.txt"), "missing file in list: {list_stdout}");
+
+    // Copy ONLY the chunk(s) containing z/pickme.txt (omit chunk_000001.vdrv!)
+    let entry = res
+        .metadata
+        .files
+        .iter()
+        .find(|f| f.relative_path == "z/pickme.txt")
+        .unwrap();
+    for cname in entry.required_chunk_filenames() {
+        fs::copy(all_chunks.path().join(&cname), partial_chunks.path().join(&cname)).unwrap();
+    }
+    assert!(!partial_chunks.path().join("chunk_000001.vdrv").exists());
+
+    // 2. Restore ONLY z/pickme.txt from partial_chunks (without chunk 1)!
+    let out = Command::new(bin)
+        .env("VD_TEST_PASS", passphrase)
+        .args(["--passphrase-env", "VD_TEST_PASS", "--manifest"])
+        .arg(&manifest_file)
+        .args(["restore", "--input"])
+        .arg(partial_chunks.path())
+        .arg("--output")
+        .arg(restored.path())
+        .args(["--filter", "z/pickme.txt"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "filtered restore failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        fs::read(restored.path().join("z/pickme.txt")).unwrap(),
+        b"found in single chunk via CLI!"
+    );
+    assert!(!restored.path().join("a/big.bin").exists());
+}
