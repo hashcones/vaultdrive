@@ -4,13 +4,14 @@
 
 Written in Rust. Encrypts every byte in RAM with **AES-256-GCM** + **Argon2id** before it ever touches the network, writes **zero temporary files** to your disk, and lets you recover either a **single file from a single 500 MiB chunk** or an entire folder from the same `vaultdrive.exe`.
 
-![VaultDrive Windows App](docs/screenshot.png)
+![VaultDrive — Encrypt & Upload Tab](docs/screenshot.png)
+*Main **Encrypt & Upload** tab — streaming 500 MiB encrypted chunks straight to Google Drive with optional per-chunk Auto-Delete and a collapsible Activity Log.*
 
 ---
 
 ## Why VaultDrive?
 
-* **One portable `.exe` (~6.5 MiB):** Double-click `vaultdrive.exe` for the native GUI (**Encrypt & Upload** + **Decrypt & Restore** tabs), or pass arguments in PowerShell/CMD to script recovery. No runtime or installer required.
+* **One portable `.exe` (~7.4 MiB):** Double-click `vaultdrive.exe` for the native GUI (**Encrypt & Upload** + **Decrypt & Restore** tabs), or pass arguments in PowerShell/CMD to script recovery. No runtime or installer required.
 * **100% client-side encryption, zero temp files:** Streams `folder → smart Zstd → AES-256-GCM (500 MiB chunks) → Google Drive resumable upload (8 MiB slices)` directly in RAM (~30–40 MiB peak during streaming).
 * **Single-chunk random-access recovery (`v2`):** Need one file out of a 90 GB backup? Unlock your manifest to see which exact 500 MiB chunk holds it, download *only that chunk* from Google Drive, and restore just that file.
 * **Split-knowledge local manifests:** By default, `manifest.vdrv.json` (containing your Argon2id salt and encrypted file index) stays **on your PC** and is never uploaded to Google Drive—Drive only ever stores opaque `.vdrv` ciphertext blobs.
@@ -60,6 +61,9 @@ VaultDrive talks directly from your PC to Google's API with no third-party serve
 ---
 
 ## How to Decrypt & Restore
+
+![VaultDrive — Decrypt & Restore Tab](docs/screenshot-decrypt.png)
+***Decrypt & Restore** tab — unlock any local `v1`/`v2` manifest to browse files, filter by pattern, see the exact chunk(s) required, and run single-chunk or full restores.*
 
 ### Option A: Inside the GUI (Easiest)
 1. Switch to the **Decrypt & Restore** tab in `vaultdrive.exe`.
