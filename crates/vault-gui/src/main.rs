@@ -58,9 +58,9 @@ enum CompressionChoice {
 impl CompressionChoice {
     fn label(self) -> &'static str {
         match self {
-            CompressionChoice::ZstdFast => "Zstd Fast (Level 3)",
-            CompressionChoice::ZstdBalanced => "Zstd Balanced (Level 6)",
-            CompressionChoice::None => "None (Fastest for videos/archives)",
+            CompressionChoice::ZstdFast => "Zstd Fast (Level 3 · Auto-skips media/archives)",
+            CompressionChoice::ZstdBalanced => "Zstd Balanced (Level 6 · Auto-skips media/archives)",
+            CompressionChoice::None => "None (Uncompressed)",
         }
     }
 

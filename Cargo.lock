@@ -3609,7 +3609,7 @@ dependencies = [
 
 [[package]]
 name = "vault-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -3631,7 +3631,7 @@ dependencies = [
 
 [[package]]
 name = "vault-decrypt"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "indicatif",
@@ -3643,7 +3643,7 @@ dependencies = [
 
 [[package]]
 name = "vault-gdrive"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -3664,7 +3664,7 @@ dependencies = [
 
 [[package]]
 name = "vault-gui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "directories",

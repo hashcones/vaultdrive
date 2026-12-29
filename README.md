@@ -50,7 +50,7 @@ Because VaultDrive runs locally on your PC without any third-party backend serve
 1. Double-click `vault-uploader.exe` (no runtime or installer needed).
 2. Drag and drop any folder onto the window (or click **Browse Folder...**).
 3. Enter a strong passphrase (and confirm it).
-4. Keep **500 MiB (Recommended)** chunk size and **Zstd Fast** (or **None** if backing up already-compressed videos/archives).
+4. Keep **500 MiB (Recommended)** chunk size and **Zstd Fast** (automatically reuses a single Zstd context across files and skips already-compressed media/archives & tiny `<256 B` files).
 5. Choose **Manifest Storage**:
    - **Local Only (Never upload manifest to Drive)** *(default)* — uploads only opaque `.vdrv` ciphertext chunks to Google Drive and saves `<backup_name>.vdrv.json` locally (default `Documents\VaultDrive-Manifests`). Keep this local manifest backed up: without its salt, Drive chunks cannot be decrypted.
    - **Google Drive + Local Copy** — uploads `manifest.vdrv.json` alongside chunks and also keeps a local copy.

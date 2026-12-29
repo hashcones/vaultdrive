@@ -17,8 +17,8 @@ pub use format::{
     MIN_CHUNK_SIZE_BYTES,
 };
 pub use pipeline::{
-    run_backup, scan_folder, BackupConfig, BackupResult, FolderScan, LocalDirSink,
-    ManifestDelivery, PipelineEvent,
+    run_backup, scan_folder, should_skip_zstd, BackupConfig, BackupResult, FolderScan,
+    LocalDirSink, ManifestDelivery, PipelineEvent,
 };
 pub use restore::{
     inspect_backup, inspect_backup_with_manifest, list_backup_files, matches_any_filter,

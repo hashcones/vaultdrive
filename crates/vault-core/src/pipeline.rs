@@ -495,6 +495,99 @@ impl<'a, S: ChunkSink> Write for TrackedFileWriter<'a, S> {
 
 const EMPTY_SHA256_HEX: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
+/// Minimum file size (bytes) worth running through Zstd; tiny files incur frame overhead for ~0 savings.
+const MIN_ZSTD_COMPRESS_BYTES: u64 = 256;
+
+/// Well-known already-compressed file extensions where Zstd spends CPU for ~0% size reduction.
+const INCOMPRESSIBLE_EXTENSIONS: &[&str] = &[
+    // Video
+    "mp4", "m4v", "mkv", "webm", "mov", "avi", "flv", "wmv", "ts", "m2ts", "hevc", "h264", "h265",
+    // Audio
+    "mp3", "aac", "m4a", "ogg", "opus", "flac", "wma",
+    // Compressed images
+    "jpg", "jpeg", "png", "webp", "avif", "heic", "heif", "gif", "jxl",
+    // Archives, installers & compressed containers
+    "zip", "7z", "rar", "gz", "tgz", "bz2", "xz", "zst", "zstd", "lz4", "br", "cab", "iso", "dmg",
+    "apk", "ipa", "jar", "whl", "deb", "rpm", "msi",
+    // Compressed office/ebook ZIP containers
+    "docx", "xlsx", "pptx", "odt", "ods", "odp", "epub",
+];
+
+/// Returns true if Zstd should be skipped for this file (stored uncompressed per-file in v2).
+pub fn should_skip_zstd(path: &Path, file_len: u64) -> bool {
+    if file_len < MIN_ZSTD_COMPRESS_BYTES {
+        return true;
+    }
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    INCOMPRESSIBLE_EXTENSIONS
+        .iter()
+        .any(|known| ext.eq_ignore_ascii_case(known))
+}
+
+fn compress_reader_reusable<R: Read, W: Write>(
+    encoder: &mut zstd::stream::raw::Encoder<'static>,
+    reader: &mut R,
+    writer: &mut W,
+    in_buf: &mut [u8],
+    out_buf: &mut [u8],
+) -> io::Result<()> {
+    use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
+
+    // Reset session-only state: clears all prior file history while reusing allocated hash/window tables.
+    encoder.reinit()?;
+
+    loop {
+        let n = reader.read(in_buf)?;
+        if n == 0 {
+            break;
+        }
+        let mut input = InBuffer::around(&in_buf[..n]);
+        while input.pos() < n {
+            let written = {
+                let mut output = OutBuffer::around(out_buf);
+                encoder.run(&mut input, &mut output)?;
+                output.pos()
+            };
+            if written > 0 {
+                writer.write_all(&out_buf[..written])?;
+            }
+        }
+    }
+
+    loop {
+        let (remaining, written) = {
+            let mut output = OutBuffer::around(out_buf);
+            let rem = encoder.finish(&mut output, true)?;
+            (rem, output.pos())
+        };
+        if written > 0 {
+            writer.write_all(&out_buf[..written])?;
+        }
+        if remaining == 0 {
+            break;
+        }
+    }
+
+    Ok(())
+}
+
+fn copy_with_buf<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    buf: &mut [u8],
+) -> io::Result<()> {
+    loop {
+        let n = reader.read(buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+    }
+    Ok(())
+}
+
 fn stream_directory_indexed_v2<S: ChunkSink>(
     source_dir: &Path,
     encryptor: &mut ChunkedEncryptor<S>,
@@ -508,6 +601,16 @@ fn stream_directory_indexed_v2<S: ChunkSink>(
     let mut source_bytes_read: u64 = 0;
     let mut directories: Vec<String> = Vec::new();
     let mut file_index: Vec<FileIndexEntry> = Vec::new();
+
+    // Allocate reusable Zstd context and I/O scratch buffers once for the entire backup.
+    let mut reusable_zstd = match compression {
+        CompressionMode::Zstd => Some(
+            zstd::stream::raw::Encoder::new(zstd_level).map_err(VaultError::Io)?,
+        ),
+        CompressionMode::None => None,
+    };
+    let mut in_buf = vec![0u8; 128 * 1024];
+    let mut out_buf = vec![0u8; 128 * 1024];
 
     let walker = WalkDir::new(source_dir)
         .follow_links(false)
@@ -547,6 +650,17 @@ fn stream_directory_indexed_v2<S: ChunkSink>(
                     offset_in_frame: 0,
                 });
             } else {
+                let effective_compression = match compression {
+                    CompressionMode::None => CompressionMode::None,
+                    CompressionMode::Zstd => {
+                        if should_skip_zstd(full_path, meta.len()) {
+                            CompressionMode::None
+                        } else {
+                            CompressionMode::Zstd
+                        }
+                    }
+                };
+
                 let file = File::open(full_path)?;
                 let mut reader = HashingCancellableReader {
                     inner: file,
@@ -563,16 +677,23 @@ fn stream_directory_indexed_v2<S: ChunkSink>(
                     stored_size: 0,
                 };
 
-                match compression {
+                match effective_compression {
                     CompressionMode::None => {
-                        io::copy(&mut reader, &mut tracked).map_err(map_io_or_cancel(cancel))?;
+                        copy_with_buf(&mut reader, &mut tracked, &mut in_buf)
+                            .map_err(map_io_or_cancel(cancel))?;
                     }
                     CompressionMode::Zstd => {
-                        let mut zstd_enc =
-                            zstd::stream::write::Encoder::new(&mut tracked, zstd_level)
-                                .map_err(VaultError::Io)?;
-                        io::copy(&mut reader, &mut zstd_enc).map_err(map_io_or_cancel(cancel))?;
-                        zstd_enc.finish().map_err(map_io_or_cancel(cancel))?;
+                        let enc = reusable_zstd
+                            .as_mut()
+                            .expect("reusable Zstd encoder initialized when Zstd enabled");
+                        compress_reader_reusable(
+                            enc,
+                            &mut reader,
+                            &mut tracked,
+                            &mut in_buf,
+                            &mut out_buf,
+                        )
+                        .map_err(map_io_or_cancel(cancel))?;
                     }
                 }
 
@@ -592,7 +713,7 @@ fn stream_directory_indexed_v2<S: ChunkSink>(
                     original_size,
                     stored_size,
                     sha256_hex,
-                    compression,
+                    compression: effective_compression,
                     start_chunk: cursor.chunk_index,
                     end_chunk,
                     start_frame_index: cursor.frame_index,

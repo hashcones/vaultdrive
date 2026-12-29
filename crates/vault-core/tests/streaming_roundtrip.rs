@@ -443,3 +443,101 @@ fn v1_legacy_backup_remains_fully_compatible_including_filtered_restore() {
     assert!(filtered_restore_dir.path().join("docs/nested/notes.json").is_file());
     assert!(!filtered_restore_dir.path().join("media/random_a.bin").exists());
 }
+
+#[test]
+fn v2_reusable_zstd_and_smart_skip_mixed_files() {
+    let src_dir = TempDir::new().unwrap();
+    let vault_dir = TempDir::new().unwrap();
+    let restore_dir = TempDir::new().unwrap();
+    let selective_dir = TempDir::new().unwrap();
+
+    fs::create_dir_all(src_dir.path().join("many")).unwrap();
+    fs::create_dir_all(src_dir.path().join("media")).unwrap();
+
+    // 1. Compressible text file (>= 256 bytes) -> MUST be Zstd-compressed.
+    let big_log = "2026-12-29 INFO VaultDrive streaming encryption log line\n".repeat(200);
+    fs::write(src_dir.path().join("app.log"), &big_log).unwrap();
+
+    // 2. Tiny file (< 256 bytes) -> auto-skipped to CompressionMode::None.
+    fs::write(src_dir.path().join("tiny.txt"), b"short note").unwrap();
+
+    // 3. Recognized already-compressed extensions (case-insensitive) -> auto-skipped to None.
+    let fake_mp4 = vec![0xABu8; 4096];
+    fs::write(src_dir.path().join("media/clip.MP4"), &fake_mp4).unwrap();
+    let fake_zip = vec![0xCDu8; 4096];
+    fs::write(src_dir.path().join("media/archive.zip"), &fake_zip).unwrap();
+
+    // 4. 250 distinct small compressible files exercising reusable ZSTD_CCtx reinit().
+    for i in 0..250u32 {
+        let body = format!("File #{i:03} repeatable payload ").repeat(40);
+        fs::write(src_dir.path().join(format!("many/f_{i:03}.txt")), body).unwrap();
+    }
+
+    let pass = "ReusableZstdSmartSkip!21";
+    let mut cfg = BackupConfig::new(src_dir.path().to_path_buf(), pass.into());
+    cfg.compression = CompressionMode::Zstd;
+    cfg.zstd_level = 6;
+    cfg.kdf_override = Some(TEST_KDF);
+
+    let sink = LocalDirSink::new(vault_dir.path().to_path_buf()).unwrap();
+    let res = run_backup(&cfg, sink, Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+
+    let find = |p: &str| {
+        res.metadata
+            .files
+            .iter()
+            .find(|f| f.relative_path == p)
+            .expect(p)
+    };
+
+    let log_entry = find("app.log");
+    assert_eq!(log_entry.compression, CompressionMode::Zstd);
+    assert!(log_entry.stored_size < log_entry.original_size);
+
+    let tiny_entry = find("tiny.txt");
+    assert_eq!(tiny_entry.compression, CompressionMode::None);
+    assert_eq!(tiny_entry.stored_size, tiny_entry.original_size);
+
+    let mp4_entry = find("media/clip.MP4");
+    assert_eq!(mp4_entry.compression, CompressionMode::None);
+    assert_eq!(mp4_entry.stored_size, mp4_entry.original_size);
+
+    let zip_entry = find("media/archive.zip");
+    assert_eq!(zip_entry.compression, CompressionMode::None);
+
+    let small_entry = find("many/f_123.txt");
+    assert_eq!(small_entry.compression, CompressionMode::Zstd);
+    assert!(small_entry.stored_size < small_entry.original_size);
+
+    // Full verify & full restore
+    let (_, _, verified) = verify_backup(vault_dir.path(), pass, |_| {}).unwrap();
+    assert_eq!(verified, 254);
+    let (_, _, restored) = restore_backup(vault_dir.path(), restore_dir.path(), pass, |_| {}).unwrap();
+    assert_eq!(restored, 254);
+
+    assert_eq!(fs::read_to_string(restore_dir.path().join("app.log")).unwrap(), big_log);
+    assert_eq!(fs::read(restore_dir.path().join("tiny.txt")).unwrap(), b"short note");
+    assert_eq!(fs::read(restore_dir.path().join("media/clip.MP4")).unwrap(), fake_mp4);
+    assert_eq!(
+        fs::read_to_string(restore_dir.path().join("many/f_249.txt")).unwrap(),
+        format!("File #{:03} repeatable payload ", 249).repeat(40)
+    );
+
+    // Selective random-access restore of BOTH a Zstd file and an auto-skipped MP4 file
+    let manifest_path = vault_dir.path().join(MANIFEST_FILENAME);
+    let (_, _, sel_count) = vault_core::restore_backup_filtered(
+        vault_dir.path(),
+        &manifest_path,
+        selective_dir.path(),
+        pass,
+        &["media/clip.MP4".to_string(), "many/f_099.txt".to_string()],
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(sel_count, 2);
+    assert_eq!(fs::read(selective_dir.path().join("media/clip.MP4")).unwrap(), fake_mp4);
+    assert_eq!(
+        fs::read_to_string(selective_dir.path().join("many/f_099.txt")).unwrap(),
+        format!("File #{:03} repeatable payload ", 99).repeat(40)
+    );
+}
