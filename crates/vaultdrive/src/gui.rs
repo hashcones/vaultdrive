@@ -10,14 +10,26 @@ use chrono::Local;
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use vault_core::{
     list_backup_files, matches_any_filter, restore_backup_filtered, run_backup, scan_folder,
-    verify_backup_with_manifest, BackupConfig, BackupMetadata, CompressionMode, FolderScan,
-    ListedFile, LocalDirSink, ManifestDelivery, PipelineEvent, RestoreEvent, VaultManifest,
-    DEFAULT_CHUNK_SIZE_BYTES, MANIFEST_FILENAME,
+    verify_backup_with_manifest, AutoDeleteMode, BackupConfig, BackupMetadata, CompressionMode,
+    FolderScan, ListedFile, LocalDirSink, ManifestDelivery, PipelineEvent, RestoreEvent,
+    VaultManifest, DEFAULT_CHUNK_SIZE_BYTES, MANIFEST_FILENAME,
 };
 use vault_gdrive::{
     authenticate_interactive, build_http_client, DriveAccountInfo, GoogleDriveClient,
     OAuthClientConfig, TokenStore,
 };
+
+fn auto_delete_label(mode: AutoDeleteMode) -> &'static str {
+    match mode {
+        AutoDeleteMode::Off => "Off (Keep local files)",
+        AutoDeleteMode::PerChunk => {
+            "Per Chunk (Wipe uploaded files after each chunk; keeps mid-chunk file)"
+        }
+        AutoDeleteMode::AfterAllChunks => {
+            "After All Chunks (Wipe local files once entire backup finishes)"
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
@@ -140,6 +152,8 @@ enum WorkerMessage {
         total_encrypted: u64,
         destination_desc: String,
         local_manifest_path: Option<PathBuf>,
+        local_files_deleted: u64,
+        local_bytes_freed: u64,
     },
     BackupFailed(String),
     BackupCancelled,
@@ -184,6 +198,8 @@ struct VaultDriveApp {
 
     manifest_mode: ManifestStorageMode,
     local_manifest_folder: Option<PathBuf>,
+    auto_delete: AutoDeleteMode,
+    auto_delete_confirmed: bool,
 
     passphrase: String,
     confirm_passphrase: String,
@@ -207,6 +223,8 @@ struct VaultDriveApp {
     current_chunk_limit: u64,
     total_encrypted_bytes: u64,
     chunks_completed: u32,
+    local_files_deleted: u64,
+    local_bytes_freed: u64,
 
     // Decrypt & Restore tab state
     decrypt_manifest_path: Option<PathBuf>,
@@ -281,6 +299,8 @@ impl VaultDriveApp {
             anonymous_drive_folder: false,
             manifest_mode: ManifestStorageMode::LocalOnly,
             local_manifest_folder: default_manifest_folder(),
+            auto_delete: AutoDeleteMode::Off,
+            auto_delete_confirmed: false,
             passphrase: String::new(),
             confirm_passphrase: String::new(),
             show_passphrase: false,
@@ -301,6 +321,8 @@ impl VaultDriveApp {
             current_chunk_limit: DEFAULT_CHUNK_SIZE_BYTES,
             total_encrypted_bytes: 0,
             chunks_completed: 0,
+            local_files_deleted: 0,
+            local_bytes_freed: 0,
             decrypt_manifest_path: None,
             decrypt_chunks_dir: None,
             decrypt_output_dir: None,
@@ -320,7 +342,7 @@ impl VaultDriveApp {
 
         app.push_log(
             LogLevel::Info,
-            "VaultDrive v1.0.0 initialized (AES-256-GCM + Argon2id + HKDF-SHA256 · v2 Random-Access).",
+            "VaultDrive v1.1 initialized (AES-256-GCM + Argon2id + HKDF-SHA256 · v2 Random-Access).",
         );
 
         match TokenStore::default_store() {
@@ -541,6 +563,9 @@ impl VaultDriveApp {
         if self.passphrase != self.confirm_passphrase {
             return Err("Passphrases do not match.");
         }
+        if self.auto_delete != AutoDeleteMode::Off && !self.auto_delete_confirmed {
+            return Err("Check the Auto-Delete confirmation box before starting.");
+        }
         match self.target {
             UploadTarget::GoogleDrive => {
                 if self.drive_client.is_none() {
@@ -589,6 +614,7 @@ impl VaultDriveApp {
         cfg.chunk_size_limit = chunk_size_limit;
         cfg.compression = compression;
         cfg.zstd_level = zstd_level;
+        cfg.auto_delete = self.auto_delete;
 
         if self.target == UploadTarget::GoogleDrive {
             let manifest_file_name = format!("{}.vdrv.json", sanitize_filename_stem(&backup_name));
@@ -622,6 +648,8 @@ impl VaultDriveApp {
         self.current_chunk_limit = chunk_size_limit;
         self.total_encrypted_bytes = 0;
         self.chunks_completed = 0;
+        self.local_files_deleted = 0;
+        self.local_bytes_freed = 0;
 
         let cancel = Arc::clone(&self.backup_cancel);
         let tx = self.tx.clone();
@@ -634,9 +662,10 @@ impl VaultDriveApp {
                 self.push_log(
                     LogLevel::Info,
                     format!(
-                        "Starting live encrypted stream -> Google Drive '{root_folder}/{drive_subfolder_name}' (chunk limit: {}, manifest: {})",
+                        "Starting live encrypted stream -> Google Drive '{root_folder}/{drive_subfolder_name}' (chunk limit: {}, manifest: {}, auto-delete: {})",
                         human_bytes(chunk_size_limit),
-                        self.manifest_mode.label()
+                        self.manifest_mode.label(),
+                        auto_delete_label(self.auto_delete)
                     ),
                 );
 
@@ -683,6 +712,8 @@ impl VaultDriveApp {
                                     "Google Drive: {root_folder}/{drive_subfolder_name}"
                                 ),
                                 local_manifest_path: done.local_manifest_path,
+                                local_files_deleted: done.local_files_deleted,
+                                local_bytes_freed: done.local_bytes_freed,
                             });
                         }
                         Err(vault_core::VaultError::Cancelled) => {
@@ -701,9 +732,10 @@ impl VaultDriveApp {
                 self.push_log(
                     LogLevel::Info,
                     format!(
-                        "Starting local encrypted stream -> {} (chunk limit: {})",
+                        "Starting local encrypted stream -> {} (chunk limit: {}, auto-delete: {})",
                         out_dir.display(),
-                        human_bytes(chunk_size_limit)
+                        human_bytes(chunk_size_limit),
+                        auto_delete_label(self.auto_delete)
                     ),
                 );
 
@@ -731,6 +763,8 @@ impl VaultDriveApp {
                                 total_encrypted: done.metadata.total_encrypted_bytes,
                                 destination_desc: out_dir.display().to_string(),
                                 local_manifest_path: done.local_manifest_path,
+                                local_files_deleted: done.local_files_deleted,
+                                local_bytes_freed: done.local_bytes_freed,
                             });
                         }
                         Err(vault_core::VaultError::Cancelled) => {
@@ -1023,6 +1057,28 @@ impl VaultDriveApp {
                             ),
                         );
                     }
+                    PipelineEvent::LocalFilesDeleted {
+                        files_deleted,
+                        bytes_freed,
+                        after_chunk,
+                    } => {
+                        self.local_files_deleted += files_deleted;
+                        self.local_bytes_freed += bytes_freed;
+                        let when = match after_chunk {
+                            Some(idx) => format!(
+                                "after chunk #{} committed (mid-chunk file preserved)",
+                                idx + 1
+                            ),
+                            None => "after final manifest verification".to_string(),
+                        };
+                        self.push_log(
+                            LogLevel::Warn,
+                            format!(
+                                "Auto-deleted {files_deleted} local file(s) ({} freed) {when}.",
+                                human_bytes(bytes_freed)
+                            ),
+                        );
+                    }
                     PipelineEvent::UploadingManifest => {
                         self.status_line = "Uploading encrypted manifest.vdrv.json...".to_string();
                     }
@@ -1039,12 +1095,25 @@ impl VaultDriveApp {
                     total_encrypted,
                     destination_desc,
                     local_manifest_path,
+                    local_files_deleted,
+                    local_bytes_freed,
                 } => {
                     self.backup_running = false;
-                    self.status_line = format!(
-                        "Backup complete! {chunks} chunk(s), {} encrypted.",
-                        human_bytes(total_encrypted)
-                    );
+                    self.auto_delete_confirmed = false;
+                    self.local_files_deleted = local_files_deleted;
+                    self.local_bytes_freed = local_bytes_freed;
+                    self.status_line = if local_files_deleted > 0 {
+                        format!(
+                            "Backup complete! {chunks} chunk(s), {} encrypted · wiped {local_files_deleted} local file(s) ({} freed).",
+                            human_bytes(total_encrypted),
+                            human_bytes(local_bytes_freed)
+                        )
+                    } else {
+                        format!(
+                            "Backup complete! {chunks} chunk(s), {} encrypted.",
+                            human_bytes(total_encrypted)
+                        )
+                    };
                     self.push_log(
                         LogLevel::Success,
                         format!(
@@ -1503,6 +1572,59 @@ impl VaultDriveApp {
                             ui.end_row();
                         }
                     }
+
+                    ui.label("Auto-Delete Local:");
+                    ui.vertical(|ui| {
+                        let prev_mode = self.auto_delete;
+                        ui.add_enabled_ui(!self.backup_running, |ui| {
+                            egui::ComboBox::from_id_salt("auto_delete_combo")
+                                .width(430.0)
+                                .selected_text(auto_delete_label(self.auto_delete))
+                                .show_ui(ui, |ui| {
+                                    for mode in [
+                                        AutoDeleteMode::Off,
+                                        AutoDeleteMode::PerChunk,
+                                        AutoDeleteMode::AfterAllChunks,
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut self.auto_delete,
+                                            mode,
+                                            auto_delete_label(mode),
+                                        );
+                                    }
+                                });
+                        });
+                        if self.auto_delete != prev_mode {
+                            self.auto_delete_confirmed = false;
+                        }
+                        if self.auto_delete != AutoDeleteMode::Off {
+                            let desc = match self.auto_delete {
+                                AutoDeleteMode::PerChunk => {
+                                    "After each uploaded chunk commits, VaultDrive atomically updates a checkpoint manifest and permanently deletes every file finished in completed chunks (strictly keeping any mid-chunk file in progress)."
+                                }
+                                AutoDeleteMode::AfterAllChunks => {
+                                    "Local source files stay untouched until EVERY chunk and the final manifest succeed, then all backed-up source files are permanently deleted."
+                                }
+                                AutoDeleteMode::Off => "",
+                            };
+                            ui.label(
+                                RichText::new(desc)
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(248, 113, 113)),
+                            );
+                            ui.add_enabled(
+                                !self.backup_running,
+                                egui::Checkbox::new(
+                                    &mut self.auto_delete_confirmed,
+                                    RichText::new(
+                                        "Confirm: permanently delete local source files after verified upload",
+                                    )
+                                    .color(Color32::from_rgb(251, 191, 36)),
+                                ),
+                            );
+                        }
+                    });
+                    ui.end_row();
                 });
         });
 
@@ -1620,6 +1742,17 @@ impl VaultDriveApp {
                 stat_pill(ui, "Chunks Completed", &self.chunks_completed.to_string());
                 stat_pill(ui, "Throughput", &format!("{mb_per_sec:.1} MiB/s"));
                 stat_pill(ui, "Elapsed", &format_duration(elapsed as u64));
+                if self.local_files_deleted > 0 {
+                    stat_pill(
+                        ui,
+                        "Local Freed",
+                        &format!(
+                            "{} ({} files)",
+                            human_bytes(self.local_bytes_freed),
+                            self.local_files_deleted
+                        ),
+                    );
+                }
             });
         });
     }

@@ -418,6 +418,21 @@ impl<S: ChunkSink> ChunkedEncryptor<S> {
             .unwrap_or(0)
     }
 
+    /// Returns all chunks that have been completely encrypted and durably committed to the sink.
+    pub fn completed_chunks(&self) -> &[ChunkRecord] {
+        &self.completed_chunks
+    }
+
+    /// Returns total plaintext/compressed payload bytes fed into the encryptor so far.
+    pub fn total_archive_bytes(&self) -> u64 {
+        self.total_archive_bytes
+    }
+
+    /// Returns total ciphertext bytes emitted to the sink so far.
+    pub fn total_encrypted_bytes(&self) -> u64 {
+        self.total_encrypted_bytes
+    }
+
     fn check_cancelled(&self) -> Result<()> {
         if self.cancel.load(Ordering::Relaxed) {
             return Err(VaultError::Cancelled);

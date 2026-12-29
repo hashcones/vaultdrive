@@ -50,6 +50,10 @@ VaultDrive talks directly from your PC to Google's API with no third-party serve
      * **Local Only *(default, highest privacy)*:** Saves `<backup_name>.vdrv.json` to `Documents\VaultDrive-Manifests` and **never uploads it to Drive**. ⚠️ *Back up your local manifests (e.g., USB drive or password manager) — Drive chunks cannot be decrypted without the manifest's salt.*
      * **Google Drive + Local Copy:** Uploads the manifest alongside your chunks and keeps a local copy.
      * **Google Drive Only:** Uploads the manifest with your chunks so you can restore on any new PC with just your Google account + passphrase.
+   * **Auto-Delete Local *(optional, requires confirmation)*:**
+     * **Off *(default)*:** Keeps all local source files untouched.
+     * **Per Chunk:** After each 500 MiB chunk commits to Google Drive, atomically writes a crash-safe checkpoint manifest and deletes every file 100% finished in completed chunks (strictly preserving any file currently being processed mid-chunk).
+     * **After All Chunks:** Keeps all local files untouched until every chunk and the final manifest succeed, then deletes all backed-up source files and prunes empty subdirectories.
    * **Hide folder name on Drive:** Names the remote Drive folder generically (`vault_YYYYMMDD_HHMMSS`) instead of your local folder's name.
 4. Click **Encrypt & Stream to Google Drive**.
 

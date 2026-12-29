@@ -541,3 +541,188 @@ fn v2_reusable_zstd_and_smart_skip_mixed_files() {
         format!("File #{:03} repeatable payload ", 99).repeat(40)
     );
 }
+
+#[test]
+fn auto_delete_per_chunk_preserves_mid_chunk_file_and_writes_recoverable_checkpoint() {
+    use std::sync::Mutex;
+
+    let src_dir = TempDir::new().unwrap();
+    let chunks_dir = TempDir::new().unwrap();
+    let manifest_dir = TempDir::new().unwrap();
+    let final_restore_dir = TempDir::new().unwrap();
+
+    fs::create_dir_all(src_dir.path().join("sub")).unwrap();
+
+    let mut rng = StdRng::seed_from_u64(0xCAFE_BEEF_7777_1111);
+    let mut first = vec![0u8; 700_000];
+    rng.fill_bytes(&mut first);
+    let mut spanning = vec![0u8; 1_600_000];
+    rng.fill_bytes(&mut spanning);
+    let mut last = vec![0u8; 400_000];
+    rng.fill_bytes(&mut last);
+
+    let p_first = src_dir.path().join("01_first.bin");
+    let p_spanning = src_dir.path().join("sub/02_spanning.bin");
+    let p_last = src_dir.path().join("sub/03_last.bin");
+    fs::write(&p_first, &first).unwrap();
+    fs::write(&p_spanning, &spanning).unwrap();
+    fs::write(&p_last, &last).unwrap();
+
+    let manifest_path = manifest_dir.path().join("per_chunk.vdrv.json");
+    let pass = "PerChunkAutoDelete!11";
+    let mut cfg = BackupConfig::new(src_dir.path().to_path_buf(), pass.into());
+    cfg.chunk_size_limit = 1024 * 1024; // 1 MiB chunks
+    cfg.compression = CompressionMode::None;
+    cfg.manifest_delivery = vault_core::ManifestDelivery::LocalOnly(manifest_path.clone());
+    cfg.auto_delete = vault_core::AutoDeleteMode::PerChunk;
+    cfg.kdf_override = Some(TEST_KDF);
+
+    let mid_chunk_checked = Arc::new(Mutex::new(false));
+    let mid_flag = Arc::clone(&mid_chunk_checked);
+    let p_first_c = p_first.clone();
+    let p_span_c = p_spanning.clone();
+    let p_last_c = p_last.clone();
+    let mpath_c = manifest_path.clone();
+    let cdir_c = chunks_dir.path().to_path_buf();
+    let first_expected = first.clone();
+
+    let sink = LocalDirSink::new(chunks_dir.path().to_path_buf()).unwrap();
+    let res = run_backup(&cfg, sink, Arc::new(AtomicBool::new(false)), move |ev| {
+        if let vault_core::PipelineEvent::LocalFilesDeleted {
+            files_deleted,
+            after_chunk: Some(0),
+            ..
+        } = ev
+        {
+            // Right after chunk #0 finishes uploading (while 02_spanning.bin is mid-chunk):
+            assert_eq!(files_deleted, 1);
+            assert!(!p_first_c.exists(), "01_first.bin must be deleted after chunk 0");
+            assert!(
+                p_span_c.exists(),
+                "mid-chunk file 02_spanning.bin MUST NOT be deleted yet"
+            );
+            assert!(p_last_c.exists(), "03_last.bin must still exist");
+            assert!(
+                mpath_c.is_file(),
+                "crash-safety checkpoint manifest must exist BEFORE local deletion"
+            );
+
+            // Prove 01_first.bin is already recoverable from the checkpoint manifest mid-backup!
+            let cp_restore = TempDir::new().unwrap();
+            let (_, _, cnt) = vault_core::restore_backup_filtered(
+                &cdir_c,
+                &mpath_c,
+                cp_restore.path(),
+                "PerChunkAutoDelete!11",
+                &["01_first.bin".to_string()],
+                |_| {},
+            )
+            .unwrap();
+            assert_eq!(cnt, 1);
+            assert_eq!(
+                fs::read(cp_restore.path().join("01_first.bin")).unwrap(),
+                first_expected
+            );
+            *mid_flag.lock().unwrap() = true;
+        }
+    })
+    .unwrap();
+
+    assert!(
+        *mid_chunk_checked.lock().unwrap(),
+        "expected per-chunk deletion event right after chunk 0"
+    );
+    assert_eq!(res.local_files_deleted, 3);
+    assert_eq!(res.local_bytes_freed, (first.len() + spanning.len() + last.len()) as u64);
+
+    // After full completion: all source files deleted, empty subdir pruned, source_dir preserved.
+    assert!(!p_first.exists());
+    assert!(!p_spanning.exists());
+    assert!(!p_last.exists());
+    assert!(!src_dir.path().join("sub").exists());
+    assert!(src_dir.path().is_dir());
+
+    // Full restore from final backup must reproduce every file byte-for-byte.
+    let (_, _, restored) = vault_core::restore_backup_with_manifest(
+        chunks_dir.path(),
+        &manifest_path,
+        final_restore_dir.path(),
+        pass,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(restored, 3);
+    assert_eq!(fs::read(final_restore_dir.path().join("01_first.bin")).unwrap(), first);
+    assert_eq!(
+        fs::read(final_restore_dir.path().join("sub/02_spanning.bin")).unwrap(),
+        spanning
+    );
+    assert_eq!(
+        fs::read(final_restore_dir.path().join("sub/03_last.bin")).unwrap(),
+        last
+    );
+}
+
+#[test]
+fn auto_delete_after_all_chunks_and_cancel_safety() {
+    let src_dir = TempDir::new().unwrap();
+    let chunks_dir = TempDir::new().unwrap();
+    let restore_dir = TempDir::new().unwrap();
+
+    fs::create_dir_all(src_dir.path().join("nested")).unwrap();
+    let mut rng = StdRng::seed_from_u64(0xDEAD_BEEF_4242);
+    let mut data1 = vec![0u8; 1_200_000];
+    rng.fill_bytes(&mut data1);
+    let mut data2 = vec![0u8; 800_000];
+    rng.fill_bytes(&mut data2);
+
+    let p1 = src_dir.path().join("a.bin");
+    let p2 = src_dir.path().join("nested/b.bin");
+    fs::write(&p1, &data1).unwrap();
+    fs::write(&p2, &data2).unwrap();
+
+    let pass = "AfterAllAutoDelete!22";
+    let mut cfg = BackupConfig::new(src_dir.path().to_path_buf(), pass.into());
+    cfg.chunk_size_limit = 1024 * 1024;
+    cfg.compression = CompressionMode::None;
+    cfg.auto_delete = vault_core::AutoDeleteMode::AfterAllChunks;
+    cfg.kdf_override = Some(TEST_KDF);
+
+    // 1. Cancel after chunk 0 -> ZERO local files may be deleted!
+    let cancel_dir = TempDir::new().unwrap();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel_cb = Arc::clone(&cancel_flag);
+    let sink_cancel = LocalDirSink::new(cancel_dir.path().to_path_buf()).unwrap();
+    let err = run_backup(&cfg, sink_cancel, cancel_flag, move |ev| {
+        if matches!(ev, vault_core::PipelineEvent::ChunkCompleted { .. }) {
+            cancel_cb.store(true, Ordering::Relaxed);
+        }
+    })
+    .err()
+    .unwrap();
+    assert!(matches!(err, VaultError::Cancelled));
+    assert!(p1.is_file(), "cancelled AfterAllChunks must NOT delete a.bin");
+    assert!(p2.is_file(), "cancelled AfterAllChunks must NOT delete b.bin");
+
+    // 2. Full run -> nothing deleted during chunks, ALL deleted only at completion!
+    let p1_c = p1.clone();
+    let p2_c = p2.clone();
+    let sink = LocalDirSink::new(chunks_dir.path().to_path_buf()).unwrap();
+    let res = run_backup(&cfg, sink, Arc::new(AtomicBool::new(false)), move |ev| {
+        if matches!(ev, vault_core::PipelineEvent::ChunkCompleted { .. }) {
+            assert!(p1_c.is_file(), "AfterAllChunks must keep files until all chunks finish");
+            assert!(p2_c.is_file(), "AfterAllChunks must keep files until all chunks finish");
+        }
+    })
+    .unwrap();
+
+    assert_eq!(res.local_files_deleted, 2);
+    assert!(!p1.exists());
+    assert!(!p2.exists());
+    assert!(!src_dir.path().join("nested").exists());
+
+    let (_, _, restored) = restore_backup(chunks_dir.path(), restore_dir.path(), pass, |_| {}).unwrap();
+    assert_eq!(restored, 2);
+    assert_eq!(fs::read(restore_dir.path().join("a.bin")).unwrap(), data1);
+    assert_eq!(fs::read(restore_dir.path().join("nested/b.bin")).unwrap(), data2);
+}
