@@ -13,7 +13,7 @@ fn cli_info_verify_and_restore_end_to_end() {
     let restored = TempDir::new().unwrap();
 
     fs::create_dir_all(src.path().join("sub")).unwrap();
-    fs::write(src.path().join("hello.txt"), b"hello from vaultdrive cli test").unwrap();
+    fs::write(src.path().join("hello.txt"), b"hello from vaultdrive unified cli test").unwrap();
     fs::write(src.path().join("sub/data.bin"), vec![0x5Au8; 1_500_000]).unwrap();
 
     let passphrase = "CliTestPassphrase!99";
@@ -25,7 +25,7 @@ fn cli_info_verify_and_restore_end_to_end() {
     let sink = LocalDirSink::new(vault.path().to_path_buf()).unwrap();
     run_backup(&cfg, sink, Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_vault-decrypt");
+    let bin = env!("CARGO_BIN_EXE_vaultdrive");
 
     // 1. info --no-decrypt
     let out = Command::new(bin)
@@ -33,7 +33,11 @@ fn cli_info_verify_and_restore_end_to_end() {
         .arg(vault.path())
         .output()
         .unwrap();
-    assert!(out.status.success(), "info failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "info failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // 2. verify using --passphrase-env
     let out = Command::new(bin)
@@ -42,9 +46,16 @@ fn cli_info_verify_and_restore_end_to_end() {
         .arg(vault.path())
         .output()
         .unwrap();
-    assert!(out.status.success(), "verify failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "verify failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("VERIFIED OK"), "unexpected verify output: {stdout}");
+    assert!(
+        stdout.contains("VERIFIED OK"),
+        "unexpected verify output: {stdout}"
+    );
 
     // 3. restore using --passphrase-env
     let out = Command::new(bin)
@@ -55,11 +66,15 @@ fn cli_info_verify_and_restore_end_to_end() {
         .arg(restored.path())
         .output()
         .unwrap();
-    assert!(out.status.success(), "restore failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "restore failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     assert_eq!(
         fs::read(restored.path().join("hello.txt")).unwrap(),
-        b"hello from vaultdrive cli test"
+        b"hello from vaultdrive unified cli test"
     );
     assert_eq!(
         fs::read(restored.path().join("sub/data.bin")).unwrap(),
@@ -88,18 +103,20 @@ fn cli_separate_local_manifest_verify_and_restore() {
     assert!(!chunks_only.path().join("manifest.vdrv.json").exists());
     assert!(manifest_file.is_file());
 
-    let bin = env!("CARGO_BIN_EXE_vault-decrypt");
+    let bin = env!("CARGO_BIN_EXE_vaultdrive");
 
-    // info with --manifest only (no --input required)
     let out = Command::new(bin)
         .args(["--manifest"])
         .arg(&manifest_file)
         .args(["info", "--no-decrypt"])
         .output()
         .unwrap();
-    assert!(out.status.success(), "info failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "info failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
-    // restore using --manifest <file> and --input <chunks_only>
     let out = Command::new(bin)
         .env("VD_TEST_PASS", passphrase)
         .args(["--passphrase-env", "VD_TEST_PASS", "--manifest"])
@@ -110,7 +127,11 @@ fn cli_separate_local_manifest_verify_and_restore() {
         .arg(restored.path())
         .output()
         .unwrap();
-    assert!(out.status.success(), "restore failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "restore failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(
         fs::read(restored.path().join("secret.txt")).unwrap(),
         b"split-knowledge backup payload"
@@ -127,7 +148,6 @@ fn cli_v2_list_and_single_chunk_filtered_restore() {
 
     fs::create_dir_all(src.path().join("a")).unwrap();
     fs::create_dir_all(src.path().join("z")).unwrap();
-    // Incompressible pattern (pseudo-random via LCG) so a/big.bin fills chunk 1 & 2, pushing z/pickme.txt to chunk 2+.
     let mut big = vec![0u8; 2_200_000];
     let mut s: u64 = 0x9E37_79B9_7F4A_7C15;
     for b in &mut big {
@@ -135,7 +155,7 @@ fn cli_v2_list_and_single_chunk_filtered_restore() {
         *b = (s >> 56) as u8;
     }
     fs::write(src.path().join("a/big.bin"), &big).unwrap();
-    fs::write(src.path().join("z/pickme.txt"), b"found in single chunk via CLI!").unwrap();
+    fs::write(src.path().join("z/pickme.txt"), b"found in single chunk via unified vaultdrive!").unwrap();
 
     let manifest_file = manifest_dir.path().join("v2_cli.vdrv.json");
     let passphrase = "CliV2RandomPass!88";
@@ -148,9 +168,8 @@ fn cli_v2_list_and_single_chunk_filtered_restore() {
     let res = run_backup(&cfg, sink, Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
     assert!(res.metadata.chunks.len() >= 3);
 
-    let bin = env!("CARGO_BIN_EXE_vault-decrypt");
+    let bin = env!("CARGO_BIN_EXE_vaultdrive");
 
-    // 1. Run `vault-decrypt -m <manifest> list --filter "z/*"` with ZERO chunks provided!
     let out = Command::new(bin)
         .env("VD_TEST_PASS", passphrase)
         .args(["--passphrase-env", "VD_TEST_PASS", "--manifest"])
@@ -158,11 +177,17 @@ fn cli_v2_list_and_single_chunk_filtered_restore() {
         .args(["list", "--filter", "z/*"])
         .output()
         .unwrap();
-    assert!(out.status.success(), "list failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "list failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let list_stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(list_stdout.contains("z/pickme.txt"), "missing file in list: {list_stdout}");
+    assert!(
+        list_stdout.contains("z/pickme.txt"),
+        "missing file in list: {list_stdout}"
+    );
 
-    // Copy ONLY the chunk(s) containing z/pickme.txt (omit chunk_000001.vdrv!)
     let entry = res
         .metadata
         .files
@@ -174,7 +199,6 @@ fn cli_v2_list_and_single_chunk_filtered_restore() {
     }
     assert!(!partial_chunks.path().join("chunk_000001.vdrv").exists());
 
-    // 2. Restore ONLY z/pickme.txt from partial_chunks (without chunk 1)!
     let out = Command::new(bin)
         .env("VD_TEST_PASS", passphrase)
         .args(["--passphrase-env", "VD_TEST_PASS", "--manifest"])
@@ -186,10 +210,14 @@ fn cli_v2_list_and_single_chunk_filtered_restore() {
         .args(["--filter", "z/pickme.txt"])
         .output()
         .unwrap();
-    assert!(out.status.success(), "filtered restore failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "filtered restore failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(
         fs::read(restored.path().join("z/pickme.txt")).unwrap(),
-        b"found in single chunk via CLI!"
+        b"found in single chunk via unified vaultdrive!"
     );
     assert!(!restored.path().join("a/big.bin").exists());
 }

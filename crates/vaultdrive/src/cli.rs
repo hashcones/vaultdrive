@@ -12,9 +12,9 @@ use zeroize::Zeroizing;
 
 #[derive(Parser)]
 #[command(
-    name = "vault-decrypt",
+    name = "vaultdrive",
     version,
-    about = "Standalone offline decryption, verification, listing, and single-chunk restore CLI for VaultDrive backups (v1 & v2)"
+    about = "VaultDrive — streaming 500 MiB encrypted Google Drive uploader & offline recovery tool (run without arguments to open GUI)"
 )]
 struct Cli {
     /// Read passphrase from an environment variable instead of interactive prompt
@@ -357,7 +357,7 @@ fn run(cli: Cli) -> Result<(), String> {
     }
 }
 
-fn main() -> ExitCode {
+pub fn run_cli() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,

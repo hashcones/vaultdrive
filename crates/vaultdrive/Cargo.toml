@@ -1,19 +1,27 @@
 [package]
-name = "vault-decrypt"
+name = "vaultdrive"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "vault-decrypt"
+name = "vaultdrive"
 path = "src/main.rs"
 
 [dependencies]
+chrono.workspace = true
 clap.workspace = true
+directories.workspace = true
+eframe.workspace = true
 indicatif.workspace = true
+rfd.workspace = true
 rpassword.workspace = true
 vault-core = { path = "../vault-core" }
+vault-gdrive = { path = "../vault-gdrive" }
 zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
 
 [dev-dependencies]
 tempfile = "3.14"

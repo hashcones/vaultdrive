@@ -1,9 +1,10 @@
-name: Release Windows Binaries
+name: Release Windows Binary
 
 on:
   push:
     tags:
       - "v*"
+      - "public-release-*"
   workflow_dispatch:
 
 permissions:
@@ -25,37 +26,37 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Run unit and integration tests
-        run: cargo test -p vault-core -p vault-gdrive -p vault-decrypt
+      - name: Run full workspace test suite
+        run: cargo test --workspace
 
-      - name: Build optimized Windows release binaries
-        run: cargo build --release --target x86_64-pc-windows-msvc -p vault-gui -p vault-decrypt
+      - name: Build single optimized Windows executable (vaultdrive.exe)
+        run: cargo build --release --target x86_64-pc-windows-msvc -p vaultdrive
 
-      - name: Generate SHA-256 checksums
+      - name: Generate SHA-256 checksum
         shell: pwsh
         run: |
           $dir = "target/x86_64-pc-windows-msvc/release"
-          $files = @("vault-uploader.exe", "vault-decrypt.exe")
-          $lines = foreach ($f in $files) {
-            $hash = (Get-FileHash "$dir/$f" -Algorithm SHA256).Hash.ToLower()
-            "$hash  $f"
-          }
-          $lines | Out-File -Encoding ascii "$dir/SHA256SUMS.txt"
+          $hash = (Get-FileHash "$dir/vaultdrive.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  vaultdrive.exe" | Out-File -Encoding ascii "$dir/SHA256SUMS.txt"
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           name: "VaultDrive ${{ github.ref_name }} (Windows x64)"
           generate_release_notes: true
           body: |
-            Native Windows x86_64 build of VaultDrive.
+            Native Windows x86_64 release of **VaultDrive** — now unified into a single portable executable.
 
-            ### Included Binaries (Zero External Dependencies)
-            - **vault-uploader.exe**: Native Windows desktop GUI using the **v2 random-access indexed format** (on-the-fly streaming AES-256-GCM + Argon2id + HKDF-SHA256 in 500 MiB chunks straight to Google Drive, OAuth 2.0 PKCE + Windows DPAPI, local-only or cloud manifest options, per-file Zstd compression, zero temp files).
-            - **vault-decrypt.exe**: Standalone offline CLI supporting both **v2** (manifest-only `list`, single-chunk random-access `restore --filter`, full `verify`/`restore`) and **v1** (`v0.1.0` backups remain 100% compatible).
-            - **SHA256SUMS.txt**: SHA-256 checksums for both executables.
+            ### Included Files
+            - **`vaultdrive.exe`**: Standalone Windows GUI (**Encrypt & Upload** + **Decrypt & Restore** tabs) and CLI (`info`, `list`, `verify`, `restore`) in one binary with zero external runtime dependencies.
+            - **`SHA256SUMS.txt`**: SHA-256 checksum for verifying `vaultdrive.exe`.
+
+            ### Highlights
+            - **Zero-knowledge streaming encryption:** Argon2id + HKDF-SHA256 + AES-256-GCM in 500 MiB chunks directly to Google Drive (zero temp files).
+            - **Single-chunk random-access recovery (`v2`):** Look up any file from your manifest and download only the single 500 MiB chunk that holds it.
+            - **Reusable Zstd context + smart auto-skip:** Automatically skips already-compressed media/archives (`.mp4`, `.mkv`, `.jpg`, `.zip`, etc.) and tiny `<256 B` files.
+            - **Full `v1` backward compatibility:** Existing `v1` backups verify and restore seamlessly.
           files: |
-            target/x86_64-pc-windows-msvc/release/vault-uploader.exe
-            target/x86_64-pc-windows-msvc/release/vault-decrypt.exe
+            target/x86_64-pc-windows-msvc/release/vaultdrive.exe
             target/x86_64-pc-windows-msvc/release/SHA256SUMS.txt
