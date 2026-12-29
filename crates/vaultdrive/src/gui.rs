@@ -241,6 +241,7 @@ struct VaultDriveApp {
     decrypt_metadata_info: Option<BackupMetadata>,
     decrypt_listed_files: Vec<ListedFile>,
 
+    activity_log_open: bool,
     logs: Vec<LogEntry>,
 }
 
@@ -337,12 +338,13 @@ impl VaultDriveApp {
             decrypt_manifest_info: None,
             decrypt_metadata_info: None,
             decrypt_listed_files: Vec::new(),
+            activity_log_open: false,
             logs: Vec::new(),
         };
 
         app.push_log(
             LogLevel::Info,
-            "VaultDrive v1.1 initialized (AES-256-GCM + Argon2id + HKDF-SHA256 · v2 Random-Access).",
+            "VaultDrive v1.1.1 initialized (AES-256-GCM + Argon2id + HKDF-SHA256 · v2 Random-Access).",
         );
 
         match TokenStore::default_store() {
@@ -2032,45 +2034,72 @@ impl VaultDriveApp {
                 );
 
                 ui.add_space(6.0);
-                egui::ScrollArea::vertical()
-                    .max_height(210.0)
+                let row_height = 20.0;
+                let reserved = if self.activity_log_open { 670.0 } else { 525.0 };
+                let list_height = (ui.ctx().screen_rect().height() - reserved).clamp(210.0, 480.0);
+
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(13, 20, 36))
+                    .corner_radius(CornerRadius::same(8))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 52, 74)))
+                    .inner_margin(Margin::symmetric(8, 6))
                     .show(ui, |ui| {
-                        for f in matched_files.iter().take(500) {
-                            let chunks_str = if f.chunks.is_empty() {
-                                "0-byte".to_string()
-                            } else {
-                                f.chunks.join(", ")
-                            };
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!("{:>10}", human_bytes(f.original_size)))
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(Color32::from_rgb(148, 163, 184)),
-                                );
-                                ui.label(
-                                    RichText::new(format!("[{chunks_str}]"))
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(Color32::from_rgb(52, 211, 153)),
-                                );
-                                ui.label(
-                                    RichText::new(&f.relative_path)
-                                        .size(12.0)
-                                        .color(Color32::from_rgb(241, 245, 249)),
-                                );
+                        ui.set_width(ui.available_width());
+                        egui::ScrollArea::vertical()
+                            .id_salt("manifest_files_scroll")
+                            .auto_shrink([false, false])
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                            )
+                            .min_scrolled_height(list_height)
+                            .max_height(list_height)
+                            .show_rows(ui, row_height, matched_files.len(), |ui, row_range| {
+                                for idx in row_range {
+                                    let f = matched_files[idx];
+                                    let chunks_str = if f.chunks.is_empty() {
+                                        "0-byte".to_string()
+                                    } else if f.chunks.len() > 2 {
+                                        format!(
+                                            "{}..{} ({} chunks)",
+                                            f.chunks.first().unwrap(),
+                                            f.chunks.last().unwrap(),
+                                            f.chunks.len()
+                                        )
+                                    } else {
+                                        f.chunks.join(", ")
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(row_height);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{:>10}",
+                                                human_bytes(f.original_size)
+                                            ))
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(Color32::from_rgb(148, 163, 184)),
+                                        );
+                                        let chunk_lbl = ui.label(
+                                            RichText::new(format!("[{chunks_str}]"))
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(Color32::from_rgb(52, 211, 153)),
+                                        );
+                                        if f.chunks.len() > 2 {
+                                            chunk_lbl.on_hover_text(f.chunks.join(", "));
+                                        }
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&f.relative_path)
+                                                    .size(12.0)
+                                                    .color(Color32::from_rgb(241, 245, 249)),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&f.relative_path);
+                                    });
+                                }
                             });
-                        }
-                        if matched_files.len() > 500 {
-                            ui.label(
-                                RichText::new(format!(
-                                    "...and {} more matching files (narrow your filter to refine).",
-                                    matched_files.len() - 500
-                                ))
-                                .size(11.5)
-                                .color(Color32::from_rgb(148, 163, 184)),
-                            );
-                        }
                     });
             } else {
                 ui.add_space(6.0);
@@ -2204,63 +2233,203 @@ impl eframe::App for VaultDriveApp {
                 });
             });
 
+        // Collapsible Activity Log pill docked cleanly at the bottom (hidden by default;
+        // clicking the title bar expands/collapses it and keeps it isolated from main content scroll).
+        egui::TopBottomPanel::bottom("activity_log_panel")
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(11, 17, 32))
+                    .inner_margin(Margin {
+                        left: 16,
+                        right: 16,
+                        top: 4,
+                        bottom: 12,
+                    }),
+            )
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(19, 28, 46))
+                    .corner_radius(CornerRadius::same(10))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 52, 74)))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+
+                        ui.horizontal(|ui| {
+                            let clear_reserve = if self.activity_log_open { 58.0 } else { 0.0 };
+                            let title_width = (ui.available_width() - clear_reserve).max(140.0);
+
+                            let title_resp = ui
+                                .allocate_ui_with_layout(
+                                    Vec2::new(title_width, 24.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        let rect = ui.max_rect();
+                                        let resp = ui.interact(
+                                            rect,
+                                            egui::Id::new("activity_log_title_bar"),
+                                            egui::Sense::click(),
+                                        );
+                                        if resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                rect.expand2(Vec2::new(4.0, 2.0)),
+                                                CornerRadius::same(6),
+                                                Color32::from_rgba_unmultiplied(51, 65, 85, 95),
+                                            );
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+
+                                        let chevron = if self.activity_log_open { "▾" } else { "▸" };
+                                        ui.label(
+                                            RichText::new(format!("{chevron}  Activity Log"))
+                                                .strong()
+                                                .size(13.5)
+                                                .color(Color32::from_rgb(226, 232, 240)),
+                                        );
+
+                                        let (badge_color, last_preview) = match self.logs.last() {
+                                            Some(last) => {
+                                                let c = match last.level {
+                                                    LogLevel::Info => {
+                                                        Color32::from_rgb(148, 163, 184)
+                                                    }
+                                                    LogLevel::Success => {
+                                                        Color32::from_rgb(52, 211, 153)
+                                                    }
+                                                    LogLevel::Warn => {
+                                                        Color32::from_rgb(251, 191, 36)
+                                                    }
+                                                    LogLevel::Error => {
+                                                        Color32::from_rgb(248, 113, 113)
+                                                    }
+                                                };
+                                                (c, Some(last.message.as_str()))
+                                            }
+                                            None => (Color32::from_rgb(100, 116, 139), None),
+                                        };
+                                        badge(ui, &self.logs.len().to_string(), badge_color);
+
+                                        let hint_width = 105.0;
+                                        if !self.activity_log_open {
+                                            if let Some(preview) = last_preview {
+                                                let preview_w =
+                                                    (ui.available_width() - hint_width).max(0.0);
+                                                if preview_w > 40.0 {
+                                                    ui.allocate_ui_with_layout(
+                                                        Vec2::new(preview_w, 20.0),
+                                                        egui::Layout::left_to_right(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(preview)
+                                                                        .size(11.5)
+                                                                        .color(Color32::from_rgb(
+                                                                            148, 163, 184,
+                                                                        )),
+                                                                )
+                                                                .truncate(),
+                                                            );
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                        }
+
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let hint = if self.activity_log_open {
+                                                    "Click title to hide"
+                                                } else {
+                                                    "Click to show"
+                                                };
+                                                ui.label(
+                                                    RichText::new(hint)
+                                                        .size(11.0)
+                                                        .color(Color32::from_rgb(100, 116, 139)),
+                                                );
+                                            },
+                                        );
+
+                                        resp
+                                    },
+                                )
+                                .inner;
+
+                            if title_resp.clicked() {
+                                self.activity_log_open = !self.activity_log_open;
+                            }
+
+                            if self.activity_log_open {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("Clear").clicked() {
+                                            self.logs.clear();
+                                        }
+                                    },
+                                );
+                            }
+                        });
+
+                        if self.activity_log_open {
+                            ui.add_space(6.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("activity_log_scroll")
+                                .auto_shrink([false, false])
+                                .scroll_bar_visibility(
+                                    egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                )
+                                .max_height(145.0)
+                                .stick_to_bottom(true)
+                                .show(ui, |ui| {
+                                    for entry in &self.logs {
+                                        let color = match entry.level {
+                                            LogLevel::Info => Color32::from_rgb(203, 213, 225),
+                                            LogLevel::Success => Color32::from_rgb(52, 211, 153),
+                                            LogLevel::Warn => Color32::from_rgb(251, 191, 36),
+                                            LogLevel::Error => Color32::from_rgb(248, 113, 113),
+                                        };
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                RichText::new(format!("[{}]", entry.timestamp))
+                                                    .monospace()
+                                                    .size(11.5)
+                                                    .color(Color32::from_rgb(100, 116, 139)),
+                                            );
+                                            ui.label(
+                                                RichText::new(&entry.message)
+                                                    .size(12.0)
+                                                    .color(color),
+                                            );
+                                        });
+                                    }
+                                });
+                        }
+                    });
+            });
+
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(Color32::from_rgb(11, 17, 32))
-                    .inner_margin(Margin::same(16)),
+                    .inner_margin(Margin {
+                        left: 16,
+                        right: 16,
+                        top: 14,
+                        bottom: 8,
+                    }),
             )
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    match self.active_tab {
+                egui::ScrollArea::vertical()
+                    .id_salt("main_panel_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.active_tab {
                         ActiveTab::Encrypt => self.render_encrypt_tab(ui, ctx),
                         ActiveTab::Decrypt => self.render_decrypt_tab(ui, ctx),
-                    }
-
-                    ui.add_space(10.0);
-
-                    // Shared Activity Log
-                    card(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Activity Log")
-                                    .strong()
-                                    .size(13.5)
-                                    .color(Color32::from_rgb(203, 213, 225)),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("Clear").clicked() {
-                                    self.logs.clear();
-                                }
-                            });
-                        });
-                        ui.add_space(4.0);
-                        egui::ScrollArea::vertical()
-                            .max_height(135.0)
-                            .stick_to_bottom(true)
-                            .show(ui, |ui| {
-                                for entry in &self.logs {
-                                    let color = match entry.level {
-                                        LogLevel::Info => Color32::from_rgb(203, 213, 225),
-                                        LogLevel::Success => Color32::from_rgb(52, 211, 153),
-                                        LogLevel::Warn => Color32::from_rgb(251, 191, 36),
-                                        LogLevel::Error => Color32::from_rgb(248, 113, 113),
-                                    };
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            RichText::new(format!("[{}]", entry.timestamp))
-                                                .monospace()
-                                                .size(11.5)
-                                                .color(Color32::from_rgb(100, 116, 139)),
-                                        );
-                                        ui.label(
-                                            RichText::new(&entry.message).size(12.0).color(color),
-                                        );
-                                    });
-                                }
-                            });
                     });
-                });
             });
 
         if hovering_file && !self.backup_running && !self.decrypt_running {
@@ -2298,15 +2467,25 @@ impl eframe::App for VaultDriveApp {
 }
 
 fn configure_visuals(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    let mut scroll = egui::style::ScrollStyle::solid();
+    scroll.bar_width = 10.0;
+    scroll.handle_min_length = 26.0;
+    scroll.bar_inner_margin = 4.0;
+    scroll.bar_outer_margin = 2.0;
+    style.spacing.scroll = scroll;
+
     let mut visuals = egui::Visuals::dark();
     visuals.window_fill = Color32::from_rgb(15, 23, 42);
     visuals.panel_fill = Color32::from_rgb(11, 17, 32);
+    visuals.extreme_bg_color = Color32::from_rgb(15, 23, 42);
     visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(30, 41, 59);
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(30, 41, 59);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(51, 65, 85);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(71, 85, 105);
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(51, 65, 85);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(71, 85, 105);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(100, 116, 139);
     visuals.selection.bg_fill = Color32::from_rgb(37, 99, 235);
-    ctx.set_visuals(visuals);
+    style.visuals = visuals;
+    ctx.set_style(style);
 }
 
 fn card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
